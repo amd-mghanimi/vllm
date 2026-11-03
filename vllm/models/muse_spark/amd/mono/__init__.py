@@ -16,6 +16,7 @@ from vllm.platforms import current_platform
 
 from .decoder import (
     FIRST_LAYER,
+    FP8_KV_DTYPES,
     K5_ROWS,
     LAST_LAYER,
     NUM_CUS,
@@ -165,14 +166,17 @@ def maybe_attach_mono(lm: nn.Module) -> None:
         dims=MonoDims.from_config(text_config, world_size),
         rows=rows,
         fused_attention=fused,
+        kv_fp8=lm.vllm_config.cache_config.cache_dtype in FP8_KV_DTYPES,
     )
     logger.info(
         "Muse Spark monokernel attached: layers %d-%d of verify steps of %s "
-        "requests run as FlyDSL launches (builds S=%s; MoE activations in bf16)",
+        "requests run as FlyDSL launches (builds S=%s; MoE activations in bf16; "
+        "%s KV cache)",
         FIRST_LAYER,
         LAST_LAYER,
         ",".join(str(r // ROWS_PER_REQUEST) for r in rows),
         ",".join(map(str, built_buckets(rows))),
+        "fp8 e4m3" if model.mono.kv_fp8 else "bf16",
     )
 
 
