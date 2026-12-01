@@ -4,7 +4,6 @@
 output RMSNorm before the top-k sum, plus a shared expert."""
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
 from vllm.config import VllmConfig
@@ -24,62 +23,16 @@ from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     RowParallelLinear,
 )
-from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 
-from ..configs import ErgoConfig
-from .norm import ErgoNormScale
-from .ops.moe import expert_rmsnorm_weighted_sum
-
-
-def _relu2(x: torch.Tensor) -> torch.Tensor:
-    return F.relu(x.float()).square().to(x.dtype)
-
-
-def non_expert_linear_quant_config(
-    quant_config: QuantizationConfig | None,
-) -> QuantizationConfig | None:
-    """Pre-quantized Ergo MXFP8 checkpoints only quantize routed experts;
-    attention, dense FFN and shared-expert linears stay BF16 even though
-    `config.json` omits `ignored_layers`."""
-    if isinstance(quant_config, ModelOptMxFp8Config):
-        return None
-    return quant_config
-
-
-class ErgoMLP(nn.Module):
-    """Dense ReLU² FFN of the leading layers of MoE models."""
-
-    def __init__(
-        self,
-        config: ErgoConfig,
-        quant_config: QuantizationConfig | None,
-        prefix: str,
-    ) -> None:
-        super().__init__()
-        assert config.first_dense_intermediate_size is not None
-        self.up = ColumnParallelLinear(
-            config.hidden_size,
-            config.first_dense_intermediate_size,
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.up",
-        )
-        self.down = RowParallelLinear(
-            config.first_dense_intermediate_size,
-            config.hidden_size,
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.down",
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        up, _ = self.up(x)
-        output, _ = self.down(_relu2(up))
-        return output
+from vllm.models.ergo.common.configs import ErgoConfig
+from vllm.models.ergo.common.mlp import ErgoMLP  # noqa: F401
+from vllm.models.ergo.common.norm import ErgoNormScale
+from vllm.models.ergo.common.ops.moe import expert_rmsnorm_weighted_sum
+from vllm.models.ergo.common.utils import non_expert_linear_quant_config, relu2
 
 
 class ErgoMoE(nn.Module):
@@ -224,7 +177,7 @@ class ErgoMoE(nn.Module):
     def _shared_expert(self, x: torch.Tensor) -> torch.Tensor:
         """The TP-sharded shared expert before its norm, on the rows of `x`."""
         up, _ = self.shared_up_proj(x)
-        shared, _ = self.shared_down_proj(_relu2(up))
+        shared, _ = self.shared_down_proj(relu2(up))
         return shared
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

@@ -15,18 +15,10 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
 
-from ..configs import ErgoConfig
-from .norm import ErgoRMSNorm
-from .ops.attention import qk_norm_rope
-
-
-def _rms_norm_rows(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    """`x / sqrt(mean(x²) + eps) * weight` over the last dim, in fp32, returned
-    in `x`'s dtype."""
-    a = x.float()
-    return (a / torch.sqrt(a.square().mean(-1, keepdim=True) + eps) * weight).to(
-        x.dtype
-    )
+from vllm.models.ergo.common.configs import ErgoConfig
+from vllm.models.ergo.common.norm import ErgoRMSNorm
+from vllm.models.ergo.common.ops.attention import qk_norm_rope
+from vllm.models.ergo.common.utils import rms_norm_rows
 
 
 class ErgoAttention(nn.Module):
@@ -96,7 +88,7 @@ class ErgoAttention(nn.Module):
 
     def _norm_heads(self, heads: torch.Tensor, norm: ErgoRMSNorm) -> torch.Tensor:
         rows = heads.reshape(-1, self.head_dim)
-        return _rms_norm_rows(rows, norm.weight, self.eps).view(heads.shape)
+        return rms_norm_rows(rows, norm.weight, self.eps).view(heads.shape)
 
     def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         qkv, _ = self.wqkv(x)

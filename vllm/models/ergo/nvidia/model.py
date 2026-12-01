@@ -6,9 +6,6 @@ The residual stream stays in fp32 and is rounded to the model dtype only at
 projection inputs. Module names follow the checkpoint.
 """
 
-from collections.abc import Iterable
-
-import regex as re
 import torch
 from torch import nn
 
@@ -22,7 +19,6 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
     MixtureOfExperts,
@@ -30,16 +26,14 @@ from vllm.model_executor.models.interfaces import (
 )
 from vllm.sequence import IntermediateTensors
 
-from ..configs import ErgoConfig
+from vllm.models.ergo.common.checkpoint import ErgoCheckpointMixin
+from vllm.models.ergo.common.configs import ErgoConfig
+from vllm.models.ergo.common.norm import ErgoResidual, ErgoRMSNorm
+from vllm.models.ergo.common.ops.norm import residual_norm
+from vllm.models.ergo.common.utils import non_expert_linear_quant_config
+
 from .attention import ErgoAttention
-from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
-from .norm import ErgoResidual, ErgoRMSNorm
-from .ops.norm import residual_norm
-
-_EXPERT_SLAB_RE = re.compile(r"(.+\.feed_forward\.(up_proj|down_proj))\[(\d+):(\d+)\]")
-
-
-_EXPERT_WHOLE_RE = re.compile(r"(.+\.feed_forward)\.(up_proj|down_proj)(_scale)?$")
+from .moe import ErgoMLP, ErgoMoE
 
 
 class ErgoDecoderLayer(nn.Module):
@@ -178,7 +172,7 @@ class ErgoModel(nn.Module, EagleModelMixin):
         return hidden_states
 
 
-class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
+class ErgoForCausalLM(nn.Module, ErgoCheckpointMixin, SupportsEagle3, MixtureOfExperts):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config: ErgoConfig = vllm_config.model_config.hf_config
@@ -245,122 +239,3 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
     def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """This TP rank's vocab shard of `compute_logits`, not gathered."""
         return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
-
-    def is_unused_checkpoint_weight(self, name: str) -> bool:
-        """Expert slabs holding none of this rank's experts are never read."""
-        slab = _EXPERT_SLAB_RE.fullmatch(name)
-        if slab is None:
-            return False
-        first, end = int(slab.group(3)), int(slab.group(4))
-        return not any(first <= logical < end for _, _, logical in self._initial_slots)
-
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        params = dict(self.named_parameters())
-        loaded: set[str] = set()
-        for checkpoint_name, weight in weights:
-            if checkpoint_name.startswith("output."):
-                name = "lm_head." + checkpoint_name.removeprefix("output.")
-            else:
-                name = "model." + checkpoint_name.replace(
-                    "tok_embeddings.", "embed_tokens.", 1
-                )
-            slab = _EXPERT_SLAB_RE.fullmatch(name)
-            if slab is not None:
-                loaded |= self._load_experts(
-                    slab.group(1).rsplit(".", 1)[0],
-                    _expert_param_name(slab.group(2), is_scale=False),
-                    int(slab.group(3)),
-                    weight,
-                    transpose=True,
-                )
-                continue
-            whole = _EXPERT_WHOLE_RE.fullmatch(name)
-            if whole is not None:
-                is_scale = whole.group(3) is not None
-                if is_scale and not self._is_prequant_experts:
-                    raise ValueError(
-                        f"Unexpected expert scale {checkpoint_name} without "
-                        "pre-quantized expert quantization_config"
-                    )
-                loaded |= self._load_experts(
-                    whole.group(1),
-                    _expert_param_name(whole.group(2), is_scale),
-                    0,
-                    weight,
-                    # Pre-quantized experts are `[E, out, in]`, others `[E, in, out]`.
-                    transpose=not self._is_prequant_experts,
-                )
-                continue
-            if name.endswith((".shared_up_proj", ".shared_down_proj")):
-                # [in, out] in the checkpoint.
-                module = self.get_submodule(name)
-                module.weight.weight_loader(module.weight, weight.t())
-                name += ".weight"
-            elif name.endswith(".feed_forward.expert_output_norm.scale"):
-                # [num_experts, hidden]: keep the rows of the local slots.
-                name = name.removesuffix(".expert_output_norm.scale")
-                name += ".experts.routed_experts.expert_output_norm_scale"
-                param = params[name]
-                logicals = [logical for _, _, logical in self._initial_slots]
-                # Through the weight loader, so online quantization's layerwise
-                # loading counts these elements toward the layer.
-                weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                weight_loader(param, weight[logicals])
-            elif name.endswith(".feed_forward.gate_kernel"):
-                # [hidden, num_experts] in the checkpoint.
-                params[name].data.copy_(weight.t().to(torch.bfloat16))
-            else:
-                if name not in params:
-                    raise ValueError(f"Unknown Ergo tensor {checkpoint_name}")
-                param = params[name]
-                weight_loader = getattr(param, "weight_loader", None)
-                if weight_loader is None:
-                    if param.shape != weight.shape:
-                        raise ValueError(
-                            f"Ergo weight {checkpoint_name} has shape "
-                            f"{tuple(weight.shape)}, expected {tuple(param.shape)}"
-                        )
-                    param.data.copy_(weight)
-                else:
-                    weight_loader(param, weight)
-            loaded.add(name)
-        return loaded
-
-    def _load_experts(
-        self,
-        feed_forward_name: str,
-        param_name: str,
-        first: int,
-        experts: torch.Tensor,
-        transpose: bool,
-    ) -> set[str]:
-        """Load the logical experts `first`.. of `experts` into every physical
-        expert that replicates them; the experts' weight loader keeps only the
-        local ones."""
-        routed_experts = self.get_submodule(
-            f"{feed_forward_name}.experts"
-        ).routed_experts
-        shard_id = "w1" if param_name.startswith("w13") else "w2"
-        param = getattr(routed_experts, param_name)
-        for physical, _, logical in self._initial_slots:
-            if first <= logical < first + experts.shape[0]:
-                expert = experts[logical - first]
-                param.weight_loader(
-                    param,
-                    expert.t() if transpose else expert,
-                    param_name,
-                    shard_id=shard_id,
-                    expert_id=physical,
-                )
-        return {
-            name
-            for name, _ in routed_experts.named_parameters(
-                prefix=f"{feed_forward_name}.experts.routed_experts"
-            )
-            if name.endswith(param_name)
-        }
-
-
-def _expert_param_name(leaf: str, is_scale: bool) -> str:
-    base = "w13" if leaf == "up_proj" else "w2"
-    return f"{base}_weight_scale" if is_scale else f"{base}_weight"
