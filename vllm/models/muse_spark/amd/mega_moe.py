@@ -6,7 +6,7 @@ Muse Spark's token-sharded prefill under TP + EP (`--moe-backend aiter_mega_moe`
 Each rank feeds its own rows of the token-sharded residual stream and gets
 back its own rows of `sum_k w_k * rms_norm(gain * y_k)`, so the MoE needs no
 all-gather of the pooled rows or router logits and no reduce-scatter after.
-Batches below `VLLM_ROCM_MUSE_MEGA_MOE_MIN_TOKENS` run the AITER MXFP4 experts.
+Smaller batches run the AITER MXFP4 experts (see `_MEGA_MOE_MIN_TOKENS` in model.py).
 
 Memory: MegaMoEV2 reads the AITER experts' down projection in place, and
 copies the gate/up experts into its own layout (about 47.8 GiB per GPU for
@@ -33,7 +33,6 @@ logger = init_logger(__name__)
 MEGA_MOE_BACKEND = "aiter_mega_moe"
 # Read only under `--moe-backend aiter_mega_moe`.
 _MEGA_MOE_ENV = (
-    "VLLM_ROCM_MUSE_MEGA_MOE_MIN_TOKENS",
     "VLLM_ROCM_MUSE_MEGA_MOE_P2P_QUANT",
     "AITER_MEGA_W1_GATE_UP",
 )
@@ -95,10 +94,6 @@ class MuseSparkRocmMoEConfig(MuseSparkMoEConfig):
 @dataclass
 class MuseSparkMegaMoEConfig(MuseSparkRocmMoEConfig):
     mega_moe: bool = True
-
-
-def mega_moe_min_tokens() -> int:
-    return int(os.environ.get("VLLM_ROCM_MUSE_MEGA_MOE_MIN_TOKENS", "4096"))
 
 
 def mega_reads_staged_gate_up() -> bool:

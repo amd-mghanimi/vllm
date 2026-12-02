@@ -103,6 +103,9 @@ logger = init_logger(__name__)
 
 # Below this the fp32 Triton router GEMM is at least as fast in serving.
 _ROUTER_BF16X3_MIN_TOKENS = 16
+# Batches of at least this many tokens run the MoE through AITER MegaMoE
+# (`--moe-backend aiter_mega_moe`); smaller ones through the AITER MXFP4 experts.
+_MEGA_MOE_MIN_TOKENS = 4096
 
 
 def _supports_router_bf16x3_device() -> bool:
@@ -458,15 +461,19 @@ class MuseSparkMoE(nn.Module):
     def _mega_moe_for(self, shard: TokenShard | None):
         """The layer's MegaMoE when this batch takes it, else None. The choice
         depends only on the batch size, so every EP rank makes the same one."""
-        if shard is None or self._mega_vllm_config is None or self.is_sequence_parallel:
+        if (
+            shard is None
+            or shard.num_tokens < _MEGA_MOE_MIN_TOKENS
+            or self._mega_vllm_config is None
+            or self.is_sequence_parallel
+        ):
             return None
         if self._mega_moe is not None:
-            return self._mega_moe if shard.num_tokens >= self._mega_min_tokens else None
+            return self._mega_moe
         weights = getattr(self.experts.routed_experts, "mega_moe_weights", None)
         if weights is None:
             return None
         norm = self.post_expert_norm
-        self._mega_min_tokens = mega_moe.mega_moe_min_tokens()
         self._mega_moe = mega_moe.MuseSparkMegaMoE(
             self._mega_vllm_config,
             num_experts=self.num_experts,
@@ -478,7 +485,7 @@ class MuseSparkMoE(nn.Module):
             norm_gain_center=norm.gain_center,
             norm_eps=norm.variance_epsilon,
         )
-        return self._mega_moe if shard.num_tokens >= self._mega_min_tokens else None
+        return self._mega_moe
 
     def _forward_mega_moe(
         self, hidden_states: torch.Tensor, mega, max_tokens: int

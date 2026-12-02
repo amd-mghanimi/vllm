@@ -20,7 +20,6 @@ from vllm.models.muse_spark.amd import mega_moe
 
 ENV = (
     "VLLM_ROCM_MUSE_MEGA_MOE",
-    "VLLM_ROCM_MUSE_MEGA_MOE_MIN_TOKENS",
     "VLLM_ROCM_MUSE_MEGA_MOE_P2P_QUANT",
     "AITER_MEGA_W1_GATE_UP",
 )
