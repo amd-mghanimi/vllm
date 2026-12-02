@@ -907,7 +907,7 @@ class MuseSparkQuarkOCPMXFusedMoE(QuarkOCP_MX_MoEMethod):
         from vllm.models.muse_spark.amd import mega_moe
 
         gate_up = None
-        if mega_moe.mega_moe_enabled() and self.moe.moe_parallel_config.use_ep:
+        if getattr(self.moe, "mega_moe", False):
             gate_up = mega_moe.shuffle_mega_gate_up(layer)
         if column_sharded_down_supported(layer.moe_config):
             # From the checkpoint layout, before the AITER shuffle below; the

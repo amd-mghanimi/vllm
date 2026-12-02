@@ -59,7 +59,7 @@ from vllm.models.muse_spark.common.layers import (
     materialize_residual_path_constants,
     norm_then_gated_residual,
 )
-from vllm.models.muse_spark.common.moe import MuseSparkMoEConfig, MuseSparkRouter
+from vllm.models.muse_spark.common.moe import MuseSparkRouter
 from vllm.models.muse_spark.common.ops.fused_qk_norm_rope_kv import (
     supports_fused_kv_insert,
 )
@@ -79,7 +79,7 @@ from vllm.transformers_utils.configs.muse_spark import (
     MuseSparkTextConfig,
 )
 
-from . import fp8_dense
+from . import fp8_dense, mega_moe
 from . import ulysses_sp as usp
 from .decode_moe import MuseSparkDecodeMoE
 from .mono import MuseSparkMono, maybe_attach_mono
@@ -87,6 +87,7 @@ from .muse_moe_runner import (
     MuseMoERunner,
     MuseSparkQuarkOCPMXFusedMoE,
     MuseSparkRoutedExperts,
+    MuseSparkUnquantizedFusedMoE,
     token_sharded_moe_output,
 )
 from .ops.fused_norm_expand import fused_rmsnorm_expand
@@ -330,6 +331,11 @@ class MuseSparkMoE(nn.Module):
             token_sharded_stream_supported(vllm_config)
             and vllm_config.parallel_config.enable_expert_parallel
         )
+        # The drafter's MoE layers never take MegaMoE.
+        is_draft = isinstance(config, MuseSparkDSparkConfig)
+        if not is_draft:
+            mega_moe.validate_mega_moe_config(vllm_config, self.defer_reduce)
+        self.use_mega_moe = not is_draft and mega_moe.mega_moe_requested(vllm_config)
 
         self.ep_size = get_ep_group().device_group.size()
         self.n_routed_experts = config.num_local_experts
@@ -424,11 +430,29 @@ class MuseSparkMoE(nn.Module):
             routed_experts_cls=self.post_norm_routed_experts_cls,
             runner_cls=self.post_norm_runner_cls,
             runner_args={"post_expert_norm": self.post_expert_norm},
-            moe_config_cls=MuseSparkMoEConfig,
+            moe_config_cls=(
+                mega_moe.MuseSparkMegaMoEConfig
+                if self.use_mega_moe
+                else mega_moe.MuseSparkRocmMoEConfig
+            ),
             reduce_results=not self.defer_reduce,
         )
+        quant_method = self.experts.routed_experts.quant_method
+        if self.use_mega_moe and not isinstance(
+            quant_method, MuseSparkQuarkOCPMXFusedMoE
+        ):
+            # MXFP4 checkpoints keep some layers' experts BF16 (Muse Spark Open:
+            # layers 0 and 61); those layers run without MegaMoE.
+            if quant_config is None or not isinstance(
+                quant_method, MuseSparkUnquantizedFusedMoE
+            ):
+                raise NotImplementedError(
+                    "--moe-backend aiter_mega_moe requires MXFP4 (W4A4) experts; "
+                    f"got {type(quant_method).__name__}."
+                )
+            self.use_mega_moe = False
         self.decode_moe = MuseSparkDecodeMoE.create(self)
-        self._mega_vllm_config = vllm_config if self.defer_reduce else None
+        self._mega_vllm_config = vllm_config if self.use_mega_moe else None
         self._mega_moe = None
 
     def _mega_moe_for(self, shard: TokenShard | None):
@@ -441,14 +465,9 @@ class MuseSparkMoE(nn.Module):
         weights = getattr(self.experts.routed_experts, "mega_moe_weights", None)
         if weights is None:
             return None
-        from vllm.models.muse_spark.amd.mega_moe import (
-            MuseSparkMegaMoE,
-            mega_moe_min_tokens,
-        )
-
         norm = self.post_expert_norm
-        self._mega_min_tokens = mega_moe_min_tokens()
-        self._mega_moe = MuseSparkMegaMoE(
+        self._mega_min_tokens = mega_moe.mega_moe_min_tokens()
+        self._mega_moe = mega_moe.MuseSparkMegaMoE(
             self._mega_vllm_config,
             num_experts=self.num_experts,
             top_k=self.top_k,

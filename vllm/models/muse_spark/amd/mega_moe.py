@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """AITER MegaMoE (fused dispatch, MXFP4 GEMMs, post-route norm, combine) for
-Muse Spark's token-sharded prefill under TP + EP.
+Muse Spark's token-sharded prefill under TP + EP (`--moe-backend aiter_mega_moe`).
 
 Each rank feeds its own rows of the token-sharded residual stream and gets
 back its own rows of `sum_k w_k * rms_norm(gain * y_k)`, so the MoE needs no
 all-gather of the pooled rows or router logits and no reduce-scatter after.
+Batches below `VLLM_ROCM_MUSE_MEGA_MOE_MIN_TOKENS` run the AITER MXFP4 experts.
 
 Memory: MegaMoEV2 reads the AITER experts' down projection in place, and
 copies the gate/up experts into its own layout (about 47.8 GiB per GPU for
@@ -16,6 +17,7 @@ whole when the first MegaMoE batch runs.
 """
 
 import os
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -23,13 +25,76 @@ import torch
 from vllm.config import VllmConfig
 from vllm.distributed import get_ep_group
 from vllm.logger import init_logger
+from vllm.models.muse_spark.common.moe import MuseSparkMoEConfig
 from vllm.utils.math_utils import next_power_of_2
 
 logger = init_logger(__name__)
 
+MEGA_MOE_BACKEND = "aiter_mega_moe"
+# Read only under `--moe-backend aiter_mega_moe`.
+_MEGA_MOE_ENV = (
+    "VLLM_ROCM_MUSE_MEGA_MOE_MIN_TOKENS",
+    "VLLM_ROCM_MUSE_MEGA_MOE_P2P_QUANT",
+    "AITER_MEGA_W1_GATE_UP",
+)
 
-def mega_moe_enabled() -> bool:
-    return os.environ.get("VLLM_ROCM_MUSE_MEGA_MOE", "0") == "1"
+
+def mega_moe_requested(vllm_config: VllmConfig) -> bool:
+    return vllm_config.kernel_config.moe_backend == MEGA_MOE_BACKEND
+
+
+def validate_mega_moe_config(vllm_config: VllmConfig, token_sharded: bool) -> None:
+    """Reject `--moe-backend aiter_mega_moe` deployments MegaMoE cannot serve, and
+    MegaMoE environment variables set without it. `token_sharded`: whether the
+    layer's residual stream is token-sharded across TP + EP."""
+    if "VLLM_ROCM_MUSE_MEGA_MOE" in os.environ:
+        raise ValueError(
+            "VLLM_ROCM_MUSE_MEGA_MOE is not read: select Muse Spark's AITER "
+            "MegaMoE with --moe-backend aiter_mega_moe."
+        )
+    if not mega_moe_requested(vllm_config):
+        stray = [name for name in _MEGA_MOE_ENV if name in os.environ]
+        if stray:
+            raise ValueError(
+                f"{', '.join(stray)} only apply with --moe-backend aiter_mega_moe."
+            )
+        return
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.platforms.rocm import on_gfx950
+
+    if not rocm_aiter_ops.is_fused_moe_enabled():
+        raise ValueError(
+            "--moe-backend aiter_mega_moe requires VLLM_ROCM_USE_AITER=1 and "
+            "VLLM_ROCM_USE_AITER_MOE=1."
+        )
+    if not on_gfx950():
+        raise NotImplementedError("AITER MegaMoE requires gfx950.")
+    if not token_sharded:
+        raise NotImplementedError(
+            "Muse Spark runs AITER MegaMoE on its token-sharded residual stream: "
+            "--moe-backend aiter_mega_moe requires --enable-expert-parallel with "
+            "TP > 1, DP, PP and context parallel 1, no sequence-parallel MoE, and "
+            "VLLM_ROCM_MUSE_SP_MIN_TOKENS > 0."
+        )
+
+
+@dataclass
+class MuseSparkRocmMoEConfig(MuseSparkMoEConfig):
+    """Under `--moe-backend aiter_mega_moe`, the batches MegaMoE does not take
+    (and the drafter's MoE layers) pick their experts as under `auto`.
+    `mega_moe`: whether MegaMoE also reads the layer's expert weights."""
+
+    mega_moe: bool = False
+
+    def __post_init__(self) -> None:
+        if self.moe_backend == MEGA_MOE_BACKEND:
+            self.moe_backend = "auto"
+        super().__post_init__()
+
+
+@dataclass
+class MuseSparkMegaMoEConfig(MuseSparkRocmMoEConfig):
+    mega_moe: bool = True
 
 
 def mega_moe_min_tokens() -> int:
