@@ -32,7 +32,8 @@ logger = init_logger(__name__)
 
 MEGA_MOE_BACKEND = "aiter_mega_moe"
 # MegaMoEV2's `stage2_p2p_quant`: "auto", "none" or "fp8_blockwise_1x32" (see
-# P2P_QUANT_* in aiter's mega_moe_config.py). "auto" lets AITER pick per capacity.
+# P2P_QUANT_* in aiter's mega_moe_config.py). The large-input route ignores it:
+# its tune sends INT8 rows (`route_i8`).
 _P2P_QUANT = "auto"
 # Read only under `--moe-backend aiter_mega_moe`.
 _MEGA_MOE_ENV = ("AITER_MEGA_W1_GATE_UP",)
