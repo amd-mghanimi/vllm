@@ -31,11 +31,11 @@ from vllm.utils.math_utils import next_power_of_2
 logger = init_logger(__name__)
 
 MEGA_MOE_BACKEND = "aiter_mega_moe"
+# MegaMoEV2's `stage2_p2p_quant`: "auto", "none" or "fp8_blockwise_1x32" (see
+# P2P_QUANT_* in aiter's mega_moe_config.py). "auto" lets AITER pick per capacity.
+_P2P_QUANT = "auto"
 # Read only under `--moe-backend aiter_mega_moe`.
-_MEGA_MOE_ENV = (
-    "VLLM_ROCM_MUSE_MEGA_MOE_P2P_QUANT",
-    "AITER_MEGA_W1_GATE_UP",
-)
+_MEGA_MOE_ENV = ("AITER_MEGA_W1_GATE_UP",)
 
 
 def mega_moe_requested(vllm_config: VllmConfig) -> bool:
@@ -218,9 +218,7 @@ class MuseSparkMegaMoE:
                 w2=w2,
                 w2_scale=s2,
                 max_tok_per_rank=self.max_tok_per_rank,
-                stage2_p2p_quant=os.environ.get(
-                    "VLLM_ROCM_MUSE_MEGA_MOE_P2P_QUANT", "auto"
-                ),
+                stage2_p2p_quant=_P2P_QUANT,
                 swiglu_limit=0.0,
                 routed=True,
                 post_route_norm=(self.gain, self.eps),
