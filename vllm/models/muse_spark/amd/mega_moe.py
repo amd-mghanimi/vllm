@@ -47,11 +47,6 @@ def validate_mega_moe_config(vllm_config: VllmConfig, token_sharded: bool) -> No
     """Reject `--moe-backend aiter_mega_moe` deployments MegaMoE cannot serve, and
     MegaMoE environment variables set without it. `token_sharded`: whether the
     layer's residual stream is token-sharded across TP + EP."""
-    if "VLLM_ROCM_MUSE_MEGA_MOE" in os.environ:
-        raise ValueError(
-            "VLLM_ROCM_MUSE_MEGA_MOE is not read: select Muse Spark's AITER "
-            "MegaMoE with --moe-backend aiter_mega_moe."
-        )
     if not mega_moe_requested(vllm_config):
         stray = [name for name in _MEGA_MOE_ENV if name in os.environ]
         if stray:
