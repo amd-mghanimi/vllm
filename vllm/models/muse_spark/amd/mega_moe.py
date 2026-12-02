@@ -6,6 +6,13 @@ Muse Spark's token-sharded prefill under TP + EP.
 Each rank feeds its own rows of the token-sharded residual stream and gets
 back its own rows of `sum_k w_k * rms_norm(gain * y_k)`, so the MoE needs no
 all-gather of the pooled rows or router logits and no reduce-scatter after.
+
+Memory: MegaMoEV2 reads the AITER experts' down projection in place, and
+copies the gate/up experts into its own layout (about 47.8 GiB per GPU for
+Muse Spark Open at EP8) unless AITER's MegaMoE is built to read them in place
+(`AITER_MEGA_W1_GATE_UP=separated`), which leaves only a copy of their scales
+(about 1.9 GiB). The MORI symmetric heap (`MORI_SHMEM_HEAP_SIZE`) is reserved
+whole when the first MegaMoE batch runs.
 """
 
 import os
@@ -29,10 +36,19 @@ def mega_moe_min_tokens() -> int:
     return int(os.environ.get("VLLM_ROCM_MUSE_MEGA_MOE_MIN_TOKENS", "4096"))
 
 
-def shuffle_mega_weights(layer: torch.nn.Module) -> tuple[torch.Tensor, ...]:
-    """This rank's experts, as loaded (`[E, 2I, H/2]` packed MXFP4 + e8m0
-    scales), in MegaMoEV2's layout. Copies: the loaded tensors are then
-    converted in place for the AITER experts that serve the other batches."""
+def mega_reads_staged_gate_up() -> bool:
+    """Whether MegaMoEV2 reads the AITER experts' gate/up weights in place
+    (AITER's MegaMoE built with gate rows then up rows)."""
+    return os.environ.get("AITER_MEGA_W1_GATE_UP", "interleaved") == "separated"
+
+
+def shuffle_mega_gate_up(
+    layer: torch.nn.Module,
+) -> tuple[torch.Tensor | None, torch.Tensor]:
+    """This rank's gate/up experts, as loaded (`[E, 2I, H/2]` packed MXFP4 +
+    e8m0 scales), in MegaMoEV2's layout. Copies: the loaded tensors are then
+    converted in place for the AITER experts that serve the other batches.
+    The weights are not copied (None) when MegaMoEV2 reads them in place."""
     from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
 
     fp4 = torch.float4_e2m1fn_x2
@@ -45,24 +61,44 @@ def shuffle_mega_weights(layer: torch.nn.Module) -> tuple[torch.Tensor, ...]:
             f"unexpected MXFP4 expert shapes w13 {tuple(w13.shape)} "
             f"s13 {tuple(s13.shape)} w2 {tuple(w2.shape)} s2 {tuple(s2.shape)}"
         )
+    weights = None
+    if not mega_reads_staged_gate_up():
+        weights = shuffle_weight_a16w4(w13.view(fp4).clone(), 16, True).contiguous()
     return (
-        shuffle_weight_a16w4(w13.view(fp4).clone(), 16, True).contiguous(),
+        weights,
         shuffle_scale_a16w4(
             s13.reshape(-1, hidden // 32).clone(), n, True
         ).contiguous(),
-        shuffle_weight_a16w4(w2.view(fp4).clone(), 16, False).contiguous(),
-        shuffle_scale_a16w4(s2.reshape(-1, inter // 32).clone(), n, False).contiguous(),
     )
+
+
+def mega_weights(
+    layer: torch.nn.Module, gate_up: tuple[torch.Tensor | None, torch.Tensor]
+) -> tuple[torch.Tensor, ...]:
+    """MegaMoEV2's `(w1, w1_scale, w2, w2_scale)`: the gate/up scale copy, and
+    the AITER experts' own down projection (and gate/up weights, when MegaMoEV2
+    reads them in place)."""
+    # AITER's 16x16 weight shuffle and e8m0 scale shuffle of `w2` are byte for
+    # byte MegaMoEV2's a16w4 shuffles (no padding at these shapes); only the
+    # gate/up order of `w13` differs.
+    w13, s13 = gate_up
+    if w13 is None:
+        w13 = layer.w13_weight.data
+    s2 = layer.w2_weight_scale.data
+    return (w13, s13, layer.w2_weight.data, s2.view(-1, s2.shape[-1]))
 
 
 _SHMEM_READY = False
 
 
-def _init_shmem() -> None:
+def _init_shmem(max_tok_per_rank: int) -> None:
     global _SHMEM_READY
     if _SHMEM_READY:
         return
-    os.environ.setdefault("MORI_SHMEM_HEAP_SIZE", "8G")
+    # MORI reserves the whole static heap up front. MegaMoEV2 allocates about
+    # 450 MB of symmetric tensors per rank at 2048 tokens per rank (Muse Spark:
+    # top-8, hidden 4096, EP8), so 1G per 2048 leaves about 2x headroom.
+    os.environ.setdefault("MORI_SHMEM_HEAP_SIZE", f"{-(-max_tok_per_rank // 2048)}G")
     import mori
 
     torch._C._distributed_c10d._register_process_group(
@@ -105,7 +141,7 @@ class MuseSparkMegaMoE:
         key = (self.max_tok_per_rank, self.hidden_size, self.intermediate_size)
         rt = self._runtimes.get(key)
         if rt is None:
-            _init_shmem()
+            _init_shmem(self.max_tok_per_rank)
             from aiter.ops.flydsl.kernels.mega_moe import MegaMoEV2
 
             w13, s13, w2, s2 = self.weights

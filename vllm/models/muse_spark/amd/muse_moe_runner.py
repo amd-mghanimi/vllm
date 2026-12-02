@@ -906,8 +906,9 @@ class MuseSparkQuarkOCPMXFusedMoE(QuarkOCP_MX_MoEMethod):
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         from vllm.models.muse_spark.amd import mega_moe
 
+        gate_up = None
         if mega_moe.mega_moe_enabled() and self.moe.moe_parallel_config.use_ep:
-            layer.mega_moe_weights = mega_moe.shuffle_mega_weights(layer)
+            gate_up = mega_moe.shuffle_mega_gate_up(layer)
         if column_sharded_down_supported(layer.moe_config):
             # From the checkpoint layout, before the AITER shuffle below; the
             # experts take it over when the kernel is built.
@@ -923,6 +924,8 @@ class MuseSparkQuarkOCPMXFusedMoE(QuarkOCP_MX_MoEMethod):
                 _COLUMN_SHARDED_MIN_TOKENS,
             )
         super().process_weights_after_loading(layer)
+        if gate_up is not None:
+            layer.mega_moe_weights = mega_moe.mega_weights(layer, gate_up)
 
 
 def _quantize_experts_to_mxfp4(
