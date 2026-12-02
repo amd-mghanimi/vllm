@@ -55,15 +55,15 @@ def validate_mega_moe_config(vllm_config: VllmConfig, token_sharded: bool) -> No
             )
         return
     from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.platforms.rocm import on_gfx950
+    from vllm.platforms.rocm import get_cdna_version
 
     if not rocm_aiter_ops.is_fused_moe_enabled():
         raise ValueError(
             "--moe-backend aiter_mega_moe requires VLLM_ROCM_USE_AITER=1 and "
             "VLLM_ROCM_USE_AITER_MOE=1."
         )
-    if not on_gfx950():
-        raise NotImplementedError("AITER MegaMoE requires gfx950.")
+    if get_cdna_version() < 4:
+        raise NotImplementedError("AITER MegaMoE requires CDNA4 (gfx950) or later.")
     if not token_sharded:
         raise NotImplementedError(
             "Muse Spark runs AITER MegaMoE on its token-sharded residual stream: "
