@@ -159,9 +159,10 @@ class MuseSparkMegaMoE:
                 w2_scale=s2,
                 max_tok_per_rank=self.max_tok_per_rank,
                 stage2_p2p_quant=os.environ.get(
-                    "VLLM_ROCM_MUSE_MEGA_MOE_P2P_QUANT", "int8_blockwise_1x32"
+                    "VLLM_ROCM_MUSE_MEGA_MOE_P2P_QUANT", "auto"
                 ),
                 swiglu_limit=0.0,
+                routed=True,
                 post_route_norm=(self.gain, self.eps),
             )
             logger.info_once(
@@ -171,10 +172,15 @@ class MuseSparkMegaMoE:
         return rt
 
     def __call__(
-        self, x: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor
+        self,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        max_tokens: int,
     ) -> torch.Tensor:
         """This rank's MoE output rows: a view into the shared runtime's
-        buffer, valid until the next layer's call."""
+        buffer, valid until the next layer's call. `max_tokens`: the rows of
+        the largest EP rank, the same on every rank (it picks the route)."""
         rt = self._runtime()
         rt.bind_weights(*self.weights)
         rt.post_route_norm_gain = self.gain
@@ -182,4 +188,5 @@ class MuseSparkMegaMoE:
             x.contiguous(),
             topk_weights.to(torch.float32).contiguous(),
             topk_ids.to(torch.int32).contiguous(),
+            max_tokens=max_tokens,
         )
