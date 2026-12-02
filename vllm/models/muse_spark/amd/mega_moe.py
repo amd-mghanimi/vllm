@@ -8,12 +8,10 @@ back its own rows of `sum_k w_k * rms_norm(gain * y_k)`, so the MoE needs no
 all-gather of the pooled rows or router logits and no reduce-scatter after.
 Smaller batches run the AITER MXFP4 experts (see `_MEGA_MOE_MIN_TOKENS` in model.py).
 
-Memory: MegaMoEV2 reads the AITER experts' down projection in place, and
-copies the gate/up experts into its own layout (about 47.8 GiB per GPU for
-Muse Spark Open at EP8) unless AITER's MegaMoE is built to read them in place
-(`AITER_MEGA_W1_GATE_UP=separated`), which leaves only a copy of their scales
-(about 1.9 GiB). The MORI symmetric heap (`MORI_SHMEM_HEAP_SIZE`) is reserved
-whole when the first MegaMoE batch runs.
+Memory: MegaMoEV2 reads the AITER experts' weights in place (gate/up with
+`w1_gate_up="separated"`) and keeps only a copy of their gate/up scales
+(about 1.9 GiB per GPU for Muse Spark Open at EP8). The MORI symmetric heap
+(`MORI_SHMEM_HEAP_SIZE`) is reserved whole when the first MegaMoE batch runs.
 """
 
 import os
@@ -35,8 +33,6 @@ MEGA_MOE_BACKEND = "aiter_mega_moe"
 # P2P_QUANT_* in aiter's mega_moe_config.py). The large-input route ignores it:
 # its tune sends INT8 rows (`route_i8`).
 _P2P_QUANT = "auto"
-# Read only under `--moe-backend aiter_mega_moe`.
-_MEGA_MOE_ENV = ("AITER_MEGA_W1_GATE_UP",)
 
 
 def mega_moe_requested(vllm_config: VllmConfig) -> bool:
@@ -44,15 +40,10 @@ def mega_moe_requested(vllm_config: VllmConfig) -> bool:
 
 
 def validate_mega_moe_config(vllm_config: VllmConfig, token_sharded: bool) -> None:
-    """Reject `--moe-backend aiter_mega_moe` deployments MegaMoE cannot serve, and
-    MegaMoE environment variables set without it. `token_sharded`: whether the
-    layer's residual stream is token-sharded across TP + EP."""
+    """Reject `--moe-backend aiter_mega_moe` deployments MegaMoE cannot serve.
+    `token_sharded`: whether the layer's residual stream is token-sharded
+    across TP + EP."""
     if not mega_moe_requested(vllm_config):
-        stray = [name for name in _MEGA_MOE_ENV if name in os.environ]
-        if stray:
-            raise ValueError(
-                f"{', '.join(stray)} only apply with --moe-backend aiter_mega_moe."
-            )
         return
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.platforms.rocm import get_cdna_version
@@ -92,22 +83,12 @@ class MuseSparkMegaMoEConfig(MuseSparkRocmMoEConfig):
     mega_moe: bool = True
 
 
-def mega_reads_staged_gate_up() -> bool:
-    """Whether MegaMoEV2 reads the AITER experts' gate/up weights in place
-    (AITER's MegaMoE built with gate rows then up rows)."""
-    return os.environ.get("AITER_MEGA_W1_GATE_UP", "interleaved") == "separated"
+def shuffle_mega_gate_up_scale(layer: torch.nn.Module) -> torch.Tensor:
+    """A copy of this rank's gate/up e8m0 scales, as loaded (`[E, 2I, H/32]`),
+    in MegaMoEV2's layout: the loaded scales are then converted in place for
+    the AITER experts that serve the other batches."""
+    from aiter.ops.shuffle import shuffle_scale_a16w4
 
-
-def shuffle_mega_gate_up(
-    layer: torch.nn.Module,
-) -> tuple[torch.Tensor | None, torch.Tensor]:
-    """This rank's gate/up experts, as loaded (`[E, 2I, H/2]` packed MXFP4 +
-    e8m0 scales), in MegaMoEV2's layout. Copies: the loaded tensors are then
-    converted in place for the AITER experts that serve the other batches.
-    The weights are not copied (None) when MegaMoEV2 reads them in place."""
-    from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
-
-    fp4 = torch.float4_e2m1fn_x2
     w13, s13 = layer.w13_weight.data, layer.w13_weight_scale.data
     w2, s2 = layer.w2_weight.data, layer.w2_weight_scale.data
     n, two_i, half_h = w13.shape
@@ -117,31 +98,26 @@ def shuffle_mega_gate_up(
             f"unexpected MXFP4 expert shapes w13 {tuple(w13.shape)} "
             f"s13 {tuple(s13.shape)} w2 {tuple(w2.shape)} s2 {tuple(s2.shape)}"
         )
-    weights = None
-    if not mega_reads_staged_gate_up():
-        weights = shuffle_weight_a16w4(w13.view(fp4).clone(), 16, True).contiguous()
-    return (
-        weights,
-        shuffle_scale_a16w4(
-            s13.reshape(-1, hidden // 32).clone(), n, True
-        ).contiguous(),
-    )
+    return shuffle_scale_a16w4(
+        s13.reshape(-1, hidden // 32).clone(), n, True
+    ).contiguous()
 
 
 def mega_weights(
-    layer: torch.nn.Module, gate_up: tuple[torch.Tensor | None, torch.Tensor]
+    layer: torch.nn.Module, gate_up_scale: torch.Tensor
 ) -> tuple[torch.Tensor, ...]:
-    """MegaMoEV2's `(w1, w1_scale, w2, w2_scale)`: the gate/up scale copy, and
-    the AITER experts' own down projection (and gate/up weights, when MegaMoEV2
-    reads them in place)."""
+    """MegaMoEV2's `(w1, w1_scale, w2, w2_scale)`: the AITER experts' own
+    weights and down scales, and the gate/up scale copy."""
     # AITER's 16x16 weight shuffle and e8m0 scale shuffle of `w2` are byte for
-    # byte MegaMoEV2's a16w4 shuffles (no padding at these shapes); only the
-    # gate/up order of `w13` differs.
-    w13, s13 = gate_up
-    if w13 is None:
-        w13 = layer.w13_weight.data
+    # byte MegaMoEV2's a16w4 shuffles (no padding at these shapes). `w13` holds
+    # gate rows then up rows: MegaMoEV2's w1_gate_up="separated".
     s2 = layer.w2_weight_scale.data
-    return (w13, s13, layer.w2_weight.data, s2.view(-1, s2.shape[-1]))
+    return (
+        layer.w13_weight.data,
+        gate_up_scale,
+        layer.w2_weight.data,
+        s2.view(-1, s2.shape[-1]),
+    )
 
 
 _SHMEM_READY = False
@@ -218,6 +194,7 @@ class MuseSparkMegaMoE:
                 swiglu_limit=0.0,
                 routed=True,
                 post_route_norm=(self.gain, self.eps),
+                w1_gate_up="separated",
             )
             logger.info_once(
                 "Muse Spark MegaMoE: MegaMoEV2 mtpr=%d", self.max_tok_per_rank
