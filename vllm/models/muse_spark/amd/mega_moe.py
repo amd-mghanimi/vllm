@@ -141,7 +141,7 @@ def _init_shmem(max_tok_per_rank: int) -> None:
 
 
 class MuseSparkMegaMoE:
-    """One layer's MegaMoEV2 weights and norm gain over a runtime shared by
+    """One layer's MegaMoEV2 weights and norm weight over a runtime shared by
     every layer (its symmetric-heap buffers are large)."""
 
     _runtimes: dict[tuple, Any] = {}
@@ -164,13 +164,26 @@ class MuseSparkMegaMoE:
         self.num_experts, self.top_k = num_experts, top_k
         self.hidden_size, self.intermediate_size = hidden_size, intermediate_size
         self.weights = weights
-        self.gain = (norm_weight.float() + norm_gain_center).contiguous()
+        # MegaMoEV2's post-GEMM2 RMSNorm scales by the weight, or by 1 + weight
+        # (zero-centered).
+        if norm_gain_center not in (0.0, 1.0):
+            raise NotImplementedError(
+                f"MegaMoE needs a post-expert norm gain center of 0 or 1, got "
+                f"{norm_gain_center}"
+            )
+        self.norm_weight = norm_weight.to(torch.bfloat16).contiguous()
+        self.norm_zero_centered = norm_gain_center == 1.0
         self.eps = float(norm_eps)
         tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self.max_tok_per_rank = next_power_of_2(-(-tokens // self.ep_size))
 
     def _runtime(self) -> Any:
-        key = (self.max_tok_per_rank, self.hidden_size, self.intermediate_size)
+        key = (
+            self.max_tok_per_rank,
+            self.hidden_size,
+            self.intermediate_size,
+            self.norm_zero_centered,
+        )
         rt = self._runtimes.get(key)
         if rt is None:
             _init_shmem(self.max_tok_per_rank)
@@ -193,7 +206,8 @@ class MuseSparkMegaMoE:
                 stage2_p2p_quant=_P2P_QUANT,
                 swiglu_limit=0.0,
                 routed=True,
-                post_route_norm=(self.gain, self.eps),
+                post_gemm2_rmsnorm=True,
+                post_gemm2_rms_zero_centered=self.norm_zero_centered,
                 w1_gate_up="separated",
             )
             logger.info_once(
@@ -214,10 +228,11 @@ class MuseSparkMegaMoE:
         the largest EP rank, the same on every rank (it picks the route)."""
         rt = self._runtime()
         rt.bind_weights(*self.weights)
-        rt.post_route_norm_gain = self.gain
         return rt.forward(
             x.contiguous(),
             topk_weights.to(torch.float32).contiguous(),
             topk_ids.to(torch.int32).contiguous(),
             max_tokens=max_tokens,
+            post_gemm2_rms_weight=self.norm_weight,
+            post_gemm2_rms_eps=self.eps,
         )
