@@ -16,8 +16,10 @@ from vllm.platforms import current_platform
 
 from .decoder import (
     FIRST_LAYER,
+    K5_ROWS,
     LAST_LAYER,
     NUM_CUS,
+    ROWS_PER_REQUEST,
     MonoDims,
     MonoKernels,
     MuseSparkMono,
@@ -27,6 +29,7 @@ from .decoder import (
     deployment_refusals,
     fused_attention_layers,
     layer_refusals,
+    mono_rows,
 )
 
 logger = init_logger(__name__)
@@ -53,6 +56,30 @@ def _load_kernels() -> tuple[MonoKernels | None, str | None]:
     except ImportError as e:
         return None, f"needs FlyDSL and AITER's FlyDSL helpers ({e})"
     return MonoKernels(**modules), None
+
+
+REQUESTS_OPTION = "monokernel_requests"
+
+
+def requests_option(vllm_config) -> list[int] | None:
+    """`additional_config["monokernel_requests"]`: the request counts of the
+    verify steps that run the monokernel; unset = every count a build serves.
+    """
+    extra = vllm_config.additional_config
+    value = extra.get(REQUESTS_OPTION) if isinstance(extra, dict) else None
+    if value is None:
+        return None
+    top = K5_ROWS[-1] // ROWS_PER_REQUEST
+    if (
+        not isinstance(value, list)
+        or not value
+        or any(type(n) is not int or not 1 <= n <= top for n in value)
+    ):
+        raise ValueError(
+            f"additional_config {REQUESTS_OPTION!r} must be a non-empty list of "
+            f"request counts in 1..{top}, got {value!r}."
+        )
+    return value
 
 
 def static_refusals(lm: nn.Module, tp_rank: int, tp_size: int) -> list[str]:
@@ -110,7 +137,14 @@ def maybe_attach_mono(lm: nn.Module) -> None:
             + ("; ".join(reasons) or "a peer rank refused the deployment")
         )
     assert kernels is not None
-    buckets = built_buckets(lm.vllm_config.scheduler_config.max_num_seqs)
+    rows = mono_rows(
+        lm.vllm_config.scheduler_config.max_num_seqs, requests_option(lm.vllm_config)
+    )
+    if not rows:
+        raise ValueError(
+            f"--monokernel: additional_config {REQUESTS_OPTION!r} selects no "
+            "request count up to max_num_seqs"
+        )
     max_model_len = lm.vllm_config.model_config.max_model_len
     fused = fused_attention_layers(
         model.layers, max_model_len, kernels.attn_frag.VLLM_MAX_KEYS
@@ -129,17 +163,16 @@ def maybe_attach_mono(lm: nn.Module) -> None:
         group=group.cpu_group,
         device=torch.device("cuda", torch.accelerator.current_device_index()),
         dims=MonoDims.from_config(text_config, world_size),
-        buckets=buckets,
+        rows=rows,
         fused_attention=fused,
     )
     logger.info(
-        "Muse Spark monokernel attached: layers %d-%d of verify steps with "
-        "up to %d rows run as FlyDSL launches (builds S=%s; MoE activations "
-        "in bf16)",
+        "Muse Spark monokernel attached: layers %d-%d of verify steps of %s "
+        "requests run as FlyDSL launches (builds S=%s; MoE activations in bf16)",
         FIRST_LAYER,
         LAST_LAYER,
-        buckets[-1],
-        ",".join(map(str, buckets)),
+        ",".join(str(r // ROWS_PER_REQUEST) for r in rows),
+        ",".join(map(str, built_buckets(rows))),
     )
 
 
