@@ -25,6 +25,7 @@ from vllm.models.muse_spark.common.layers import (
     MuseSparkRMSNormWithInputScale,
     norm_then_gated_residual,
 )
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
 from ..muse_moe_runner import MuseSparkQuarkOCPMXFusedMoE
 from .peer import PeerBuffer
@@ -39,7 +40,6 @@ K5_ROWS = (32, 64, 96, 128)
 WORLD_SIZE = 8
 NUM_CUS = 256
 KV_BLOCK_SIZE = 16
-HEALTH_POLL_INTERVAL = 64
 # Attention types whose verify attention runs inside the launch, per build.
 # Other builds and layer 1 run vLLM's attention op.
 FUSED_ATTENTION = {8: ("swa", "full"), 16: ("swa", "full"), 32: ("swa", "full")}
@@ -47,11 +47,59 @@ SLIDING_WINDOW = (2047, 0)
 BF16_KV_DTYPES = ("auto", "bfloat16")
 FP8_KV_DTYPES = ("fp8", "fp8_e4m3")
 # Other launches' health checks (the DSpark drafter's), run by poll_health.
-_HEALTH_CHECKS: dict[int, Callable[[], None]] = {}
+_HEALTH_CHECKS: dict[int, Callable[[bool], None]] = {}
 
 
-def register_health_check(key: int, check: Callable[[], None]) -> None:
+def register_health_check(key: int, check: Callable[[bool], None]) -> None:
     _HEALTH_CHECKS[key] = check
+
+
+class HealthWords:
+    """The health words of a set of builds, one row each: word 0 is set when
+    a launch timed out waiting for a peer rank, then one 8-word record per
+    CTA. The kernels keep running on stale peer data after a timeout, so
+    `poll` runs every step: it checks the last asynchronous copy that has
+    landed and starts the next one.
+    """
+
+    def __init__(
+        self, name: str, rank: int, words: dict[int, int], device: torch.device
+    ) -> None:
+        self.name, self.rank = name, rank
+        self.words = torch.zeros(
+            len(words), max(words.values()), dtype=torch.int32, device=device
+        )
+        self.rows = {b: self.words[j, :n] for j, (b, n) in enumerate(words.items())}
+        self._host = torch.zeros_like(self.words, device="cpu").pin_memory()
+        # Word 0 of every row, checked with one host op per poll.
+        self._flags = self._host.numpy()[:, 0]
+        self._event = torch.cuda.Event()
+        self._pending = False
+
+    def _copy(self) -> None:
+        self._host.copy_(self.words, non_blocking=True)
+        self._event.record()
+        self._pending = True
+
+    def poll(self, wait: bool = False) -> None:
+        """Raise if a launch timed out; `wait`: check the launches so far."""
+        if wait:
+            self._copy()
+            with gpu_sync_allowed():
+                self._event.synchronize()
+        if self._pending and self._event.query():
+            self._pending = False
+            if self._flags.any():
+                for b, host in zip(self.rows, self._host):
+                    if int(host[0]) != 0:
+                        records = host[8:].view(-1, 8)
+                        stuck = records[records[:, 0] != 0][:8].tolist()
+                        raise RuntimeError(
+                            f"{self.name}: rank {self.rank}, S={b}: a launch "
+                            f"timed out waiting for a peer rank {stuck}"
+                        )
+        if not self._pending:
+            self._copy()
 
 
 # The model shape the K3 build is specialized for.
@@ -578,12 +626,12 @@ class _Bucket:
         dims: MonoDims,
         device: torch.device,
         group: Any,
+        health: torch.Tensor,
     ) -> None:
         self.dims = dims
-        self.blocks = kernel.BLOCKS
         self.peers = PeerBuffer(peer_bytes + 256, group)
         self.epoch = torch.zeros(4, dtype=torch.int32, device=device)
-        self.health = torch.zeros(kernel.HEALTH_WORDS, dtype=torch.int32, device=device)
+        self.health = health
         self.timeline = torch.zeros(
             kernel.BLOCKS * kernel.TL_POINTS, dtype=torch.int64, device=device
         )
@@ -645,12 +693,13 @@ class _K3Bucket(_Bucket):
         dims: MonoDims,
         device: torch.device,
         group: Any,
+        health: torch.Tensor,
         fa: _FusedAttention | None = None,
         fused_kinds: Sequence[tuple[bool, str]] = (),
         kv_fp8: bool = False,
     ) -> None:
         w = dims.world_size
-        super().__init__(k3, k3.peer_layout(rows, w)[1], dims, device, group)
+        super().__init__(k3, k3.peer_layout(rows, w)[1], dims, device, group, health)
 
         def build(next_rope: bool, attn: str = ""):
             return k3.build(
@@ -727,13 +776,15 @@ class _K5Bucket(_Bucket):
         dims: MonoDims,
         device: torch.device,
         group: Any,
+        health: torch.Tensor,
         fa: _FusedAttention | None = None,
         fused_kinds: Sequence[str] = (),
         kv_fp8: bool = False,
     ) -> None:
         w = dims.world_size
         key = k5.build_vllm(S=rows, W=w, next_rope=True, kv_fp8=kv_fp8)
-        super().__init__(k5, k5.peer_layout(rows, w, key.bnd)[1], dims, device, group)
+        peer_bytes = k5.peer_layout(rows, w, key.bnd)[1]
+        super().__init__(k5, peer_bytes, dims, device, group, health)
         self.bnd = key.bnd
         self.launch_a, launch_b = k5.build(key)
         self.launch_b = {
@@ -866,6 +917,15 @@ class MuseSparkMono:
         self.dims = dims
         self.kv_fp8 = kv_fp8
         self.refresh_weights(model)
+        self.health = HealthWords(
+            "Muse Spark monokernel",
+            rank,
+            {
+                b: (kernels.k3 if b in K3_ROWS else kernels.k5).HEALTH_WORDS
+                for b in buckets
+            },
+            device,
+        )
         self.buckets: dict[int, _Bucket] = {}
         for b in buckets:
             kinds = FUSED_ATTENTION.get(b, ())
@@ -881,7 +941,15 @@ class MuseSparkMono:
                     {(self.weights[i].next_rope, t) for i, t in layers.items()}
                 )
                 self.buckets[b] = _K3Bucket(
-                    kernels.k3, b, dims, device, group, fa, k3_kinds, kv_fp8
+                    kernels.k3,
+                    b,
+                    dims,
+                    device,
+                    group,
+                    self.health.rows[b],
+                    fa,
+                    k3_kinds,
+                    kv_fp8,
                 )
             else:
                 self.buckets[b] = _K5Bucket(
@@ -891,6 +959,7 @@ class MuseSparkMono:
                     dims,
                     device,
                     group,
+                    self.health.rows[b],
                     fa,
                     sorted(set(layers.values())),
                     kv_fp8,
@@ -898,12 +967,8 @@ class MuseSparkMono:
         self._validated: set[int] = set()
         self._fallbacks: set[str] = set()
         self._engaged: set[int] = set()
-        self._steps = 0
-        self._health_host = {
-            b: torch.zeros_like(buf.health, device="cpu").pin_memory()
-            for b, buf in self.buckets.items()
-        }
-        self._health_event: torch.cuda.Event | None = None
+        # The first poll waits for the copy, with or without graph capture.
+        self._sync_next_poll = True
 
     def refresh_weights(self, model: nn.Module) -> None:
         """Re-take the views, e.g. after a weight reload replaced parameters."""
@@ -967,6 +1032,8 @@ class MuseSparkMono:
             )
         layers, aux_layers = model.layers, model.aux_hidden_state_layers
         bucket = self.buckets[rows]
+        # No step polls between the warmups and captures (see poll_health).
+        self._sync_next_poll |= torch.cuda.is_current_stream_capturing()
         bucket.epoch.add_(1)
 
         y = layers[0](positions, x)
@@ -1020,30 +1087,16 @@ class MuseSparkMono:
     def poll_health(self) -> None:
         """Raise if a launch timed out waiting for a peer rank.
 
-        Reads the health words with an asynchronous copy every
-        HEALTH_POLL_INTERVAL calls and checks the previous copy, so the step
-        never waits for the device.
+        The first poll, and the first after a graph capture, waits for the
+        copy, so a timeout in the startup warmups stops the server before a
+        step's output.
         """
         if torch.cuda.is_current_stream_capturing():
             return
+        wait, self._sync_next_poll = self._sync_next_poll, False
         for check in _HEALTH_CHECKS.values():
-            check()
-        self._steps += 1
-        if self._health_event is not None and self._health_event.query():
-            self._health_event = None
-            for b, host in self._health_host.items():
-                if int(host[0]) != 0:
-                    records = host[8:].view(self.buckets[b].blocks, 8)
-                    stuck = records[records[:, 0] != 0][:8].tolist()
-                    raise RuntimeError(
-                        f"Muse Spark monokernel: rank {self.rank}, S={b}: a launch "
-                        f"timed out waiting for a peer rank {stuck}"
-                    )
-        if self._health_event is None and self._steps % HEALTH_POLL_INTERVAL == 0:
-            for b, buf in self.buckets.items():
-                self._health_host[b].copy_(buf.health, non_blocking=True)
-            self._health_event = torch.cuda.Event()
-            self._health_event.record()
+            check(wait)
+        self.health.poll(wait)
 
     def close(self) -> None:
         for buf in self.buckets.values():
