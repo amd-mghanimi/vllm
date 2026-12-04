@@ -925,7 +925,9 @@ class MuseSparkQuarkOCPMXFusedMoE(QuarkOCP_MX_MoEMethod):
             )
         super().process_weights_after_loading(layer)
         if gate_up_scale is not None:
-            layer.mega_moe_weights = mega_moe.mega_weights(layer, gate_up_scale)
+            layer.mega_moe_weights, layer.mega_moe_pool = mega_moe.mega_weights(
+                layer, gate_up_scale
+            )
 
 
 def _quantize_experts_to_mxfp4(
