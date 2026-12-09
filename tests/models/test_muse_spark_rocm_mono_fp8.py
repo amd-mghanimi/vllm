@@ -115,6 +115,8 @@ class Rank:
         self.pos = (torch.arange(S, device=dev) + 1000).to(torch.int64)
         ang = torch.rand(4096, 32, device=dev, generator=g) * 6.28
         self.cos_sin = torch.cat([ang.cos(), ang.sin()], dim=1).contiguous()
+        # The KV insert's k / v scales (read by e4m3 KV builds only).
+        self.kv_scales = torch.ones(2, dtype=torch.float32, device=dev)
         self.epoch = torch.tensor([EPOCH, 0, 0, 0], dtype=torch.int32, device=dev)
         self.timeline = torch.zeros(1 << 20, dtype=torch.int64, device=dev)
 
@@ -180,6 +182,8 @@ class Rank:
             self.slots.data_ptr(),
             self.cos_sin.data_ptr(),
             self.pos.data_ptr(),
+            self.kv_scales[0].data_ptr(),
+            self.kv_scales[1].data_ptr(),
         )
         common = (
             self.scratch.data_ptr(),
