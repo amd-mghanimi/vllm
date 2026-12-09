@@ -25,6 +25,7 @@ from .decoder import (
     _routed_experts,
     built_buckets,
     config_refusals,
+    dense_fp8,
     deployment_refusals,
     fused_attention_layers,
     layer_refusals,
@@ -111,7 +112,8 @@ def maybe_attach_mono(lm: nn.Module) -> None:
             + ("; ".join(reasons) or "a peer rank refused the deployment")
         )
     assert kernels is not None
-    buckets = built_buckets(lm.vllm_config.scheduler_config.max_num_seqs)
+    fp8 = dense_fp8(model)
+    buckets = built_buckets(lm.vllm_config.scheduler_config.max_num_seqs, fp8)
     max_model_len = lm.vllm_config.model_config.max_model_len
     fused = fused_attention_layers(
         model.layers, max_model_len, kernels.attn_frag.VLLM_MAX_KEYS
@@ -137,11 +139,12 @@ def maybe_attach_mono(lm: nn.Module) -> None:
     logger.info(
         "Muse Spark monokernel attached: layers %d-%d of verify steps with "
         "up to %d rows run as FlyDSL launches (builds S=%s; MoE activations "
-        "in bf16; %s KV cache)",
+        "in bf16; %s qkv / pooler / unpooler weights; %s KV cache)",
         FIRST_LAYER,
         LAST_LAYER,
         buckets[-1],
         ",".join(map(str, buckets)),
+        "FP8 (row-scaled, W8A16)" if fp8 else "bf16",
         "fp8 e4m3" if model.mono.kv_fp8 else "bf16",
     )
 
