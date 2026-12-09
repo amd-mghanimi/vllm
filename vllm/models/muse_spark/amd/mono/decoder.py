@@ -25,6 +25,7 @@ from vllm.models.muse_spark.common.layers import (
     MuseSparkRMSNormWithInputScale,
     norm_then_gated_residual,
 )
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
 from ..muse_moe_runner import MuseSparkQuarkOCPMXFusedMoE
 from .peer import PeerBuffer
@@ -38,18 +39,67 @@ K3_ROWS = (8, 16)
 K5_ROWS = (32, 64, 96, 128)
 WORLD_SIZE = 8
 NUM_CUS = 256
-KV_BLOCK_SIZE = 16
-HEALTH_POLL_INTERVAL = 64
+KV_BLOCK_SIZES = (16, 32)  # tokens a KV cache block the KV insert supports
 # Attention types whose verify attention runs inside the launch, per build.
 # Other builds and layer 1 run vLLM's attention op.
 FUSED_ATTENTION = {8: ("swa", "full"), 16: ("swa", "full"), 32: ("swa", "full")}
 SLIDING_WINDOW = (2047, 0)
+BF16_KV_DTYPES = ("auto", "bfloat16")
+FP8_KV_DTYPES = ("fp8", "fp8_e4m3")
 # Other launches' health checks (the DSpark drafter's), run by poll_health.
-_HEALTH_CHECKS: dict[int, Callable[[], None]] = {}
+_HEALTH_CHECKS: dict[int, Callable[[bool], None]] = {}
 
 
-def register_health_check(key: int, check: Callable[[], None]) -> None:
+def register_health_check(key: int, check: Callable[[bool], None]) -> None:
     _HEALTH_CHECKS[key] = check
+
+
+class HealthWords:
+    """The health words of a set of builds, one row each: word 0 is set when
+    a launch timed out waiting for a peer rank, then one 8-word record per
+    CTA. The kernels keep running on stale peer data after a timeout, so
+    `poll` runs every step: it checks the last asynchronous copy that has
+    landed and starts the next one.
+    """
+
+    def __init__(
+        self, name: str, rank: int, words: dict[int, int], device: torch.device
+    ) -> None:
+        self.name, self.rank = name, rank
+        self.words = torch.zeros(
+            len(words), max(words.values()), dtype=torch.int32, device=device
+        )
+        self.rows = {b: self.words[j, :n] for j, (b, n) in enumerate(words.items())}
+        self._host = torch.zeros_like(self.words, device="cpu").pin_memory()
+        # Word 0 of every row, checked with one host op per poll.
+        self._flags = self._host.numpy()[:, 0]
+        self._event = torch.cuda.Event()
+        self._pending = False
+
+    def _copy(self) -> None:
+        self._host.copy_(self.words, non_blocking=True)
+        self._event.record()
+        self._pending = True
+
+    def poll(self, wait: bool = False) -> None:
+        """Raise if a launch timed out; `wait`: check the launches so far."""
+        if wait:
+            self._copy()
+            with gpu_sync_allowed():
+                self._event.synchronize()
+        if self._pending and self._event.query():
+            self._pending = False
+            if self._flags.any():
+                for b, host in zip(self.rows, self._host):
+                    if int(host[0]) != 0:
+                        records = host[8:].view(-1, 8)
+                        stuck = records[records[:, 0] != 0][:8].tolist()
+                        raise RuntimeError(
+                            f"{self.name}: rank {self.rank}, S={b}: a launch "
+                            f"timed out waiting for a peer rank {stuck}"
+                        )
+        if not self._pending:
+            self._copy()
 
 
 # The model shape the K3 build is specialized for.
@@ -281,8 +331,8 @@ def deployment_refusals(
     cache = vllm_config.cache_config
     if getattr(cache, "kv_offloading_size", None):
         reasons.append("KV offloading on")
-    if cache.cache_dtype not in ("auto", "bfloat16"):
-        reasons.append(f"kv_cache_dtype={cache.cache_dtype} (kernel: bf16)")
+    if cache.cache_dtype not in BF16_KV_DTYPES + FP8_KV_DTYPES:
+        reasons.append(f"kv_cache_dtype={cache.cache_dtype} (kernel: bf16, fp8_e4m3)")
     if vllm_config.model_config.dtype != torch.bfloat16:
         reasons.append(f"model dtype {vllm_config.model_config.dtype}")
     return reasons
@@ -333,6 +383,10 @@ def layer_refusals(model: nn.Module, dims: MonoDims) -> list[str]:
             bad(f"layer {i}: RoPE cache {_shape(rope.cos_sin_cache)}")
         if not layer.self_attn.pre_qkv_proj_norm.has_weight:
             bad(f"layer {i}: weightless pre_qkv_proj_norm")
+        for name in ("_k_scale", "_v_scale"):
+            scale = getattr(attn.attn, name, None)
+            if scale is None or scale.dtype != torch.float32 or scale.numel() != 1:
+                bad(f"layer {i}: {name} {_shape(scale)}")
         if i > LAST_LAYER:
             continue
         check_bf16(i, "o_proj", attn.o_proj.weight, (h, dims.q_rows))
@@ -380,16 +434,25 @@ def layer_refusals(model: nn.Module, dims: MonoDims) -> list[str]:
     return reasons
 
 
-def kv_cache_refusal(kv_cache: torch.Tensor, kv_heads: int) -> str | None:
-    """K3 writes bf16 LBHNC pages: `[block][kv head][16 tokens][K | V]`."""
+def kv_cache_refusal(kv_cache: torch.Tensor, kv_heads: int, kv_fp8: bool) -> str | None:
+    """K3 / HB write LBHNC pages `[block][kv head][16 or 32 tokens][K | V]`:
+    bf16, or e4m3 (uint8 storage) with `kv_fp8`. ROCM_AITER_FA splits a
+    larger block (vLLM's default is 64 tokens) into 32-token kernel blocks; a
+    draft KV cache of another dtype can also double the target's block (vLLM
+    gives every KV cache group the same page size)."""
     if kv_cache.numel() == 0:
         return "kv:unbound"
-    if kv_cache.dtype != torch.bfloat16:
+    dtypes = (torch.uint8, torch.float8_e4m3fn) if kv_fp8 else (torch.bfloat16,)
+    if kv_cache.dtype not in dtypes:
         return f"kv:{kv_cache.dtype}"
-    want_shape = (kv_heads, KV_BLOCK_SIZE, 2 * 64)
-    if tuple(kv_cache.shape[1:]) != want_shape:
+    block = kv_cache.shape[2] if kv_cache.dim() == 4 else 0
+    if block not in KV_BLOCK_SIZES or tuple(kv_cache.shape[1:]) != (
+        kv_heads,
+        block,
+        2 * 64,
+    ):
         return f"kv:shape{tuple(kv_cache.shape)}"
-    if tuple(kv_cache.stride()[1:]) != (KV_BLOCK_SIZE * 128, 128, 1):
+    if tuple(kv_cache.stride()[1:]) != (block * 128, 128, 1):
         return f"kv:stride{tuple(kv_cache.stride())}"
     return None
 
@@ -515,7 +578,7 @@ class _FusedAttention:
         """The descriptor table of this step; `q_of(i)` = layer i's q."""
         rows = {}
         for i in self.layers:
-            md, _, kv_cache, _ = get_attention_context(
+            md, attn, kv_cache, _ = get_attention_context(
                 layers[i].self_attn.attn.layer_name
             )
             rows[i] = self.af.vllm_desc(
@@ -527,6 +590,8 @@ class _FusedAttention:
                 self.part,
                 num_reqs,
                 self.scales[i],
+                attn._k_scale,
+                attn._v_scale,
             )
         key = tuple((i, *w) for i, w in rows.items())
         table = self.tables.get(key)
@@ -568,12 +633,12 @@ class _Bucket:
         dims: MonoDims,
         device: torch.device,
         group: Any,
+        health: torch.Tensor,
     ) -> None:
         self.dims = dims
-        self.blocks = kernel.BLOCKS
         self.peers = PeerBuffer(peer_bytes + 256, group)
         self.epoch = torch.zeros(4, dtype=torch.int32, device=device)
-        self.health = torch.zeros(kernel.HEALTH_WORDS, dtype=torch.int32, device=device)
+        self.health = health
         self.timeline = torch.zeros(
             kernel.BLOCKS * kernel.TL_POINTS, dtype=torch.int64, device=device
         )
@@ -606,7 +671,13 @@ class _Bucket:
             _, _, kv_cache, slots = get_attention_context(nxt.attn.layer_name)
             rope = nxt.rotary_emb
             cos_sin = rope.cos_sin_cache if rope is not None else self.no_rope
-            ptrs = (slots.data_ptr(), cos_sin.data_ptr(), positions.data_ptr())
+            ptrs = (
+                slots.data_ptr(),
+                cos_sin.data_ptr(),
+                positions.data_ptr(),
+                nxt.attn._k_scale.data_ptr(),
+                nxt.attn._v_scale.data_ptr(),
+            )
             # The kernels take the block stride (elements) in the V slot.
             kv = (kv_cache.data_ptr(), kv_cache.stride(0), *ptrs)
             stream, q, g = self.layer(mono, i, kind, attn_o, g, stream, kv, aux_layers)
@@ -629,22 +700,34 @@ class _K3Bucket(_Bucket):
         dims: MonoDims,
         device: torch.device,
         group: Any,
+        health: torch.Tensor,
         fa: _FusedAttention | None = None,
         fused_kinds: Sequence[tuple[bool, str]] = (),
+        kv_fp8: bool = False,
     ) -> None:
         w = dims.world_size
-        super().__init__(k3, k3.peer_layout(rows, w)[1], dims, device, group)
+        super().__init__(k3, k3.peer_layout(rows, w)[1], dims, device, group, health)
+
+        def build(next_rope: bool, attn: str = "", kv_block: int = 16):
+            return k3.build(
+                k3.build_vllm(
+                    S=rows,
+                    W=w,
+                    next_rope=next_rope,
+                    attn=attn,
+                    kv_fp8=kv_fp8,
+                    kv_block=kv_block,
+                )
+            )
+
+        self._build = build
+        # (next_rope, fused attention type ("": none), KV block) -> launch; the
+        # launches for a 32-token block are built on its first step
         self.launchers = {
-            next_rope: k3.build(k3.build_vllm(S=rows, W=w, next_rope=next_rope))
-            for next_rope in (True, False)
+            (next_rope, kind, 16): build(next_rope, kind)
+            for next_rope, kind in [(True, ""), (False, ""), *fused_kinds]
         }
         self.fa = fa
-        self.fused_launchers = {
-            (next_rope, kind): k3.build(
-                k3.build_vllm(S=rows, W=w, next_rope=next_rope, attn=kind)
-            )
-            for next_rope, kind in fused_kinds
-        }
         self.scratch = torch.zeros(
             k3.scratch_layout(rows, w)[1] // 4 + 64, dtype=torch.int32, device=device
         )
@@ -665,11 +748,10 @@ class _K3Bucket(_Bucket):
 
     def layer(self, mono, i, kind, attn_o, g, stream, kv, aux_layers):
         a, out = mono.weights[i], self.outs[i % 2]
-        launch = (
-            self.launchers[a.next_rope]
-            if kind is None
-            else self.fused_launchers[(a.next_rope, kind)]
-        )
+        lk = (a.next_rope, kind or "", mono.kv_block)
+        if lk not in self.launchers:
+            self.launchers[lk] = self._build(*lk)
+        launch = self.launchers[lk]
         launch(
             attn_o,
             g.data_ptr(),
@@ -708,22 +790,28 @@ class _K5Bucket(_Bucket):
         dims: MonoDims,
         device: torch.device,
         group: Any,
+        health: torch.Tensor,
         fa: _FusedAttention | None = None,
         fused_kinds: Sequence[str] = (),
+        kv_fp8: bool = False,
     ) -> None:
         w = dims.world_size
-        key = k5.build_vllm(S=rows, W=w, next_rope=True)
-        super().__init__(k5, k5.peer_layout(rows, w, key.bnd)[1], dims, device, group)
+        key = k5.build_vllm(S=rows, W=w, next_rope=True, kv_fp8=kv_fp8)
+        peer_bytes = k5.peer_layout(rows, w, key.bnd)[1]
+        super().__init__(k5, peer_bytes, dims, device, group, health)
         self.bnd = key.bnd
+        self.key, self.k5 = key, k5
         self.launch_a, launch_b = k5.build(key)
+        # (next_rope, KV block) -> HB (HB inserts the KV); 32-token builds on first use
         self.launch_b = {
-            True: launch_b,
-            False: k5.build(dataclasses.replace(key, next_rope=False))[1],
+            (True, 16): launch_b,
+            (False, 16): k5.build(dataclasses.replace(key, next_rope=False))[1],
         }
         self.launch_m = k5m.build(k5m.build_vllm(S=rows, W=w))
         self.fa = fa
+        # (attention type, KV block) -> HA; 32-token builds on first use
         self.fused_launch_a = {
-            kind: k5.build(k5.build_vllm(S=rows, W=w, next_rope=True, attn=kind))[0]
+            (kind, 16): k5.build(dataclasses.replace(key, attn=kind))[0]
             for kind in fused_kinds
         }
         i32, f32, bf16 = torch.int32, torch.float32, torch.bfloat16
@@ -756,7 +844,15 @@ class _K5Bucket(_Bucket):
     def layer(self, mono, i, kind, attn_o, g, stream, kv, aux_layers):
         nrows, a, cur = stream.shape[0], mono.weights[i], torch.cuda.current_stream()
         s_in, s_full = (stream, 1) if i == FIRST_LAYER else self.next_in
-        launch_a = self.launch_a if kind is None else self.fused_launch_a[kind]
+        if kind is None:
+            launch_a = self.launch_a
+        else:
+            ak = (kind, mono.kv_block)
+            if ak not in self.fused_launch_a:
+                self.fused_launch_a[ak] = self.k5.build(
+                    dataclasses.replace(self.key, attn=kind, kv_block=mono.kv_block)
+                )[0]
+            launch_a = self.fused_launch_a[ak]
         launch_a(
             attn_o,
             g.data_ptr(),
@@ -793,7 +889,14 @@ class _K5Bucket(_Bucket):
         )
         gather = int(i == LAST_LAYER or i + 1 in aux_layers or self.bnd == 1)
         ts, q_out, g_out = self.ts[i % 2], self.q[i % 2], self.g[i % 2]
-        self.launch_b[a.next_rope](
+        lk = (a.next_rope, mono.kv_block)
+        if lk not in self.launch_b:
+            self.launch_b[lk] = self.k5.build(
+                dataclasses.replace(
+                    self.key, next_rope=a.next_rope, kv_block=mono.kv_block
+                )
+            )[1]
+        self.launch_b[lk](
             self.part.data_ptr(),
             *a.hb,
             ts.data_ptr(),
@@ -840,10 +943,22 @@ class MuseSparkMono:
         dims: MonoDims,
         buckets: Sequence[int],
         fused_attention: dict[int, str],
+        kv_fp8: bool = False,
     ) -> None:
         self.rank = rank
         self.dims = dims
+        self.kv_fp8 = kv_fp8
+        self.kv_block = 16  # tokens a KV cache block of the current step (16 / 32)
         self.refresh_weights(model)
+        self.health = HealthWords(
+            "Muse Spark monokernel",
+            rank,
+            {
+                b: (kernels.k3 if b in K3_ROWS else kernels.k5).HEALTH_WORDS
+                for b in buckets
+            },
+            device,
+        )
         self.buckets: dict[int, _Bucket] = {}
         for b in buckets:
             kinds = FUSED_ATTENTION.get(b, ())
@@ -859,7 +974,15 @@ class MuseSparkMono:
                     {(self.weights[i].next_rope, t) for i, t in layers.items()}
                 )
                 self.buckets[b] = _K3Bucket(
-                    kernels.k3, b, dims, device, group, fa, k3_kinds
+                    kernels.k3,
+                    b,
+                    dims,
+                    device,
+                    group,
+                    self.health.rows[b],
+                    fa,
+                    k3_kinds,
+                    kv_fp8,
                 )
             else:
                 self.buckets[b] = _K5Bucket(
@@ -869,18 +992,16 @@ class MuseSparkMono:
                     dims,
                     device,
                     group,
+                    self.health.rows[b],
                     fa,
                     sorted(set(layers.values())),
+                    kv_fp8,
                 )
         self._validated: set[int] = set()
         self._fallbacks: set[str] = set()
         self._engaged: set[int] = set()
-        self._steps = 0
-        self._health_host = {
-            b: torch.zeros_like(buf.health, device="cpu").pin_memory()
-            for b, buf in self.buckets.items()
-        }
-        self._health_event: torch.cuda.Event | None = None
+        # The first poll waits for the copy, with or without graph capture.
+        self._sync_next_poll = True
 
     def refresh_weights(self, model: nn.Module) -> None:
         """Re-take the views, e.g. after a weight reload replaced parameters."""
@@ -906,11 +1027,13 @@ class MuseSparkMono:
             return f"rows:{rows}"
         if positions.dtype != torch.int64 or positions.shape != (rows,):
             return "positions"
+        blocks = set()
         for name in names[1:]:
             _, _, kv_cache, slots = get_attention_context(name)
-            reason = kv_cache_refusal(kv_cache, self.dims.local_kv_heads)
+            reason = kv_cache_refusal(kv_cache, self.dims.local_kv_heads, self.kv_fp8)
             if reason is not None:
                 return reason
+            blocks.add(kv_cache.shape[2])
             if (
                 slots is None
                 or slots.dtype != torch.int64
@@ -918,6 +1041,9 @@ class MuseSparkMono:
                 or slots.stride(-1) != 1
             ):
                 return "slot-mapping"
+        if len(blocks) != 1:
+            return f"kv:blocks{sorted(blocks)}"
+        self.kv_block = blocks.pop()
         return None
 
     def try_forward(
@@ -940,10 +1066,16 @@ class MuseSparkMono:
             self._engaged.add(n)
             kernel = "K3" if rows in K3_ROWS else "HA+HM+HB"
             logger.info(
-                "Muse Spark monokernel engaged: %d rows, %s S=%d", n, kernel, rows
+                "Muse Spark monokernel engaged: %d rows, %s S=%d, KV block %d",
+                n,
+                kernel,
+                rows,
+                self.kv_block,
             )
         layers, aux_layers = model.layers, model.aux_hidden_state_layers
         bucket = self.buckets[rows]
+        # No step polls between the warmups and captures (see poll_health).
+        self._sync_next_poll |= torch.cuda.is_current_stream_capturing()
         bucket.epoch.add_(1)
 
         y = layers[0](positions, x)
@@ -997,30 +1129,16 @@ class MuseSparkMono:
     def poll_health(self) -> None:
         """Raise if a launch timed out waiting for a peer rank.
 
-        Reads the health words with an asynchronous copy every
-        HEALTH_POLL_INTERVAL calls and checks the previous copy, so the step
-        never waits for the device.
+        The first poll, and the first after a graph capture, waits for the
+        copy, so a timeout in the startup warmups stops the server before a
+        step's output.
         """
         if torch.cuda.is_current_stream_capturing():
             return
+        wait, self._sync_next_poll = self._sync_next_poll, False
         for check in _HEALTH_CHECKS.values():
-            check()
-        self._steps += 1
-        if self._health_event is not None and self._health_event.query():
-            self._health_event = None
-            for b, host in self._health_host.items():
-                if int(host[0]) != 0:
-                    records = host[8:].view(self.buckets[b].blocks, 8)
-                    stuck = records[records[:, 0] != 0][:8].tolist()
-                    raise RuntimeError(
-                        f"Muse Spark monokernel: rank {self.rank}, S={b}: a launch "
-                        f"timed out waiting for a peer rank {stuck}"
-                    )
-        if self._health_event is None and self._steps % HEALTH_POLL_INTERVAL == 0:
-            for b, buf in self.buckets.items():
-                self._health_host[b].copy_(buf.health, non_blocking=True)
-            self._health_event = torch.cuda.Event()
-            self._health_event.record()
+            check(wait)
+        self.health.poll(wait)
 
     def close(self) -> None:
         for buf in self.buckets.values():

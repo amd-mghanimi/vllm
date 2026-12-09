@@ -64,6 +64,7 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64
 
+from . import compiled_once
 from .dev import (
     BLOCKS,
     CM_DEV,
@@ -76,8 +77,10 @@ from .dev import (
     bf_hi,
     bf_lo,
     butterfly,
+    e4m3_dword,
     fresh,
     hw_rsq,
+    inv_kv_scale,
     ld_f32,
     ld_i32,
     ld_vec,
@@ -154,12 +157,17 @@ REGION_IDS = {
 }
 
 
+KV_BLOCKS = (16, 32)  # tokens a KV cache block the insert supports
+
+
 @dataclass(frozen=True, slots=True)
 class Build:
     S: int = 32  # rows (32 / 64 / 96 / 128)
     next_rope: bool = True  # the next layer has RoPE (SWA) or not (full, NoPE)
     # this layer's verify attention fused at the HA head ("swa" / "full")
     attn: str = ""
+    kv_fp8: bool = False  # e4m3 KV cache (HB insert, HA fused attention); else bf16
+    kv_block: int = 16  # tokens a KV cache block (16 or 32)
 
     @property
     def bnd(self):
@@ -256,6 +264,8 @@ def build(key: Build):
     _KEYSTR = repr(key)  # FlyDSL disk-cache key (see k3.build)
     S = key.S
     assert S in (32, 64, 96, 128), S
+    KVB = key.kv_block  # tokens a KV cache block
+    KVB_SHIFT = KVB.bit_length() - 1
     NT = S // 16
     TS = S // W  # tokens a rank owns in the token-owner boundaries
     CO = OK_K // KCH // WAVES  # o_proj chunks a wave
@@ -296,7 +306,9 @@ def build(key: Build):
         from . import attn_frag
 
         assert key.attn in ("swa", "full"), key
-        FA = attn_frag.make(S // 8, key.attn == "swa")
+        FA = attn_frag.make(
+            S // 8, key.attn == "swa", kv_fp8=key.kv_fp8, kv_block=key.kv_block
+        )
         FaLds = FA.Lds
         # the fragment's source hash: the disk cache does not follow FA.run
         _KEYSTR = _KEYSTR + FA.key
@@ -331,8 +343,10 @@ def build(key: Build):
         pr: fx.Array[fx.Float32, 512 + 64 if BND else 8, 16]
         red4: fx.Array[fx.Float32, 32, 16]
 
-    name_a = f"muse_k5a_s{S}" + (f"_fa{key.attn}" if key.attn else "")
-    name_b = f"muse_k5b_s{S}_r{int(key.next_rope)}"
+    name_a = f"muse_k5a_s{S}" + (
+        f"_fa{key.attn}" + (f"_b{KVB}" if KVB != 16 else "") if key.attn else ""
+    )
+    name_b = f"muse_k5b_s{S}_r{int(key.next_rope)}" + (f"_b{KVB}" if KVB != 16 else "")
 
     # ------------------------------------------------------------ shared helpers
     def red_at(red, base_tile, rr, tt):
@@ -1835,6 +1849,8 @@ def build(key: Build):
         slots,
         cos_sin,
         pos,
+        k_scale,
+        v_scale,
         tag,
         health,
         tid,
@@ -1846,10 +1862,11 @@ def build(key: Build):
         """The finish of head hh (uniform), token tt (lanes 0-31 / 32-63 of a wave: two tokens): q / k as
         vLLM's fused_muse_spark_qknorm_rope_kv_insert (weightless qk-norm, GPT-J RoPE with fp32 cos / sin,
         all fp32, one RNE bf16 rounding; no qk_scale); K / V as one bf16 dword a lane into the LBHNC cache,
-        element (slot >> 4) * bstride + (kv * 16 + (slot & 15)) * 128 + 64 isv + 2p, bstride = v_cache (a
+        element (slot // B) * bstride + (kv * B + slot % B) * 128 + 64 isv + 2p, B = key.kv_block, bstride = v_cache (a
         value); each half wave stores with its own wave-uniform 64-bit block base (readlane of its slot);
         slot < 0 and tt >= nrows skipped. Rows tt >= nrows are not real rows (their q is written, their KV
-        is not)."""
+        is not). kv_fp8: e4m3 bytes (element = byte) scaled by 1 / *k_scale or *v_scale, one dword a lane
+        pair (e4m3_dword)."""
         row0 = (hh * HD) // 2 + p
         got = mb_poll(
             tag,
@@ -1880,20 +1897,23 @@ def build(key: Build):
         else:
             kv = hh - HQ - isv.select(fx.Int32(HKV), fx.Int32(0))
             slot = ld_i32(slots, fx.min(tt, nrows - 1) * 2)
+            if const_expr(key.kv_fp8):
+                w8 = e4m3_dword(o0, o1, inv_kv_scale(isv.select(v_scale, k_scale)))
             for half in range_constexpr(2):
                 sl = readlane(slot, 32 * half)
                 tl_ = readlane(tt, 32 * half)
                 mine = ((tid % 64) >= 32) if half == 1 else ((tid % 64) < 32)
                 if (sl >= 0) & (tl_ < nrows):
-                    base = k_cache + (
-                        fx.Int64(sl >> 4) * v_cache
-                        + fx.Int64(
-                            (kv * 16 + (sl & 15)) * 128
-                            + isv.select(fx.Int32(HD), fx.Int32(0))
+                    eoff = fx.Int64(sl >> KVB_SHIFT) * v_cache + fx.Int64(
+                        (kv * KVB + (sl & (KVB - 1))) * 128
+                        + isv.select(fx.Int32(HD), fx.Int32(0))
+                    )
+                    if const_expr(key.kv_fp8):
+                        st_if(mine & (p % 2 == 0), w8, k_cache + eoff, p // 2)
+                    elif mine:
+                        bo.buffer_store(
+                            bf16_pair(o0, o1), rsrc(k_cache + eoff * fx.Int64(2)), p
                         )
-                    ) * fx.Int64(2)
-                    if mine:
-                        bo.buffer_store(bf16_pair(o0, o1), rsrc(base), p)
 
     @traced
     def head_finish(
@@ -1904,6 +1924,8 @@ def build(key: Build):
         slots,
         cos_sin,
         pos,
+        k_scale,
+        v_scale,
         tag,
         health,
         tid,
@@ -1925,6 +1947,8 @@ def build(key: Build):
                     slots,
                     cos_sin,
                     pos,
+                    k_scale,
+                    v_scale,
                     tag,
                     health,
                     tid,
@@ -2116,6 +2140,8 @@ def build(key: Build):
         slots: Int64,
         cos_sin: Int64,
         pos: Int64,
+        k_scale: Int64,
+        v_scale: Int64,
         scratch: Int64,
         epoch: Int64,
         health: Int64,
@@ -2221,6 +2247,8 @@ def build(key: Build):
             slots,
             cos_sin,
             pos,
+            k_scale,
+            v_scale,
             tag,
             health,
             tid,
@@ -2319,6 +2347,8 @@ def build(key: Build):
         slots: Int64,
         cos_sin: Int64,
         pos: Int64,
+        k_scale: Int64,
+        v_scale: Int64,
         scratch: Int64,
         epoch: Int64,
         health: Int64,
@@ -2357,6 +2387,8 @@ def build(key: Build):
             slots,
             cos_sin,
             pos,
+            k_scale,
+            v_scale,
             scratch,
             epoch,
             health,
@@ -2377,13 +2409,20 @@ def build(key: Build):
             nrows,
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
-    _BUILDS[key] = (launch_a, launch_b)
+    _BUILDS[key] = (compiled_once(launch_a), compiled_once(launch_b))
     return _BUILDS[key]
 
 
-def build_vllm(S=32, W=8, next_rope=True, attn=""):
+def build_vllm(S=32, W=8, next_rope=True, attn="", kv_fp8=False, kv_block=16):
     """The HA / HB build vLLM launches for S rows (32 / 64 / 96 / 128) of a TP = EP = 8 group;
     next_rope: the next layer has RoPE (HB); attn = "swa" / "full": this layer's verify attention
-    fused at the HA head."""
+    fused at the HA head; kv_fp8: e4m3 KV cache; kv_block: tokens a KV cache block (16 / 32)."""
     assert W == 8 and S in (32, 64, 96, 128), (S, W)
-    return Build(S=S, next_rope=bool(next_rope), attn=attn)
+    assert kv_block in KV_BLOCKS, kv_block
+    return Build(
+        S=S,
+        next_rope=bool(next_rope),
+        attn=attn,
+        kv_fp8=bool(kv_fp8),
+        kv_block=kv_block,
+    )
