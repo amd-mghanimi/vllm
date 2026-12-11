@@ -892,6 +892,91 @@ def test_aiter_fa_gather_warmup_compiles_the_launched_variant(
     assert _num_gather_compiles() == compiled
 
 
+def _num_aiter_ua_compiles() -> int:
+    import importlib
+
+    total = 0
+    for module, names in (
+        (
+            "aiter.ops.triton._triton_kernels.attention.unified_attention",
+            ("kernel_unified_attention", "reduce_segments"),
+        ),
+        (
+            "aiter.ops.triton._gluon_kernels.gfx950.attention.unified_attention",
+            ("_unified_attention_gluon_kernel",),
+        ),
+    ):
+        try:
+            mod = importlib.import_module(module)
+        except ImportError:
+            continue
+        for name in names:
+            kernel = getattr(mod, name, None)
+            for cache in getattr(kernel, "device_caches", {}).values():
+                total += len(cache[0])
+    return total
+
+
+@pytest.mark.skipif(not on_mi3xx(), reason="MI300/MI350 ROCm only")
+@pytest.mark.parametrize("kv_cache_dtype,sliding_window", [("fp8", None), ("auto", 64)])
+def test_aiter_fa_ua_decode_warmup_compiles_the_launched_variants(
+    kv_cache_dtype, sliding_window
+):
+    """After the JIT warmup, speculative-decoding verify steps must not compile
+    AITER unified-attention variants, whatever the batch and context lengths."""
+    from aiter.ops.triton.unified_attention import unified_attention
+
+    from vllm.v1.attention.backends.rocm_aiter_fa import _AITER_UA_DECODE_KERNEL
+
+    max_num_seqs, max_model_len, query_len = 8, 2048, 9
+    num_blocks = max_num_seqs * max_model_len // BLOCK_SIZE
+    layer = _gather_layer(kv_cache_dtype, sliding_window, num_blocks=num_blocks)
+    layer._k_scale = torch.ones((), dtype=torch.float32)
+    layer._v_scale = torch.ones((), dtype=torch.float32)
+    (key,) = _AITER_UA_DECODE_KERNEL.get_warmup_keys(
+        layer=layer,
+        model_dtype=DIRECT_DTYPE,
+        max_query_len=query_len,
+        max_num_seqs=max_num_seqs,
+        max_model_len=max_model_len,
+    )
+    _AITER_UA_DECODE_KERNEL.compile(key)
+    compiled = _num_aiter_ua_compiles()
+
+    impl = layer.impl
+    key_cache, value_cache = impl._split_kv_cache(layer.kv_cache, use_typed=True)
+    block_table = torch.randperm(num_blocks, dtype=torch.int32).view(max_num_seqs, -1)
+    for num_seqs, context in ((1, 77), (3, 1000), (8, 2048), (5, 300)):
+        num_tokens = num_seqs * query_len
+        query = torch.randn(num_tokens, impl.num_heads, impl.head_size).to(DIRECT_DTYPE)
+        descale = (
+            layer._k_scale.expand(num_seqs, impl.num_kv_heads) if key.dequant else None
+        )
+        unified_attention(
+            q=query,
+            k=key_cache,
+            v=value_cache,
+            out=torch.empty_like(query),
+            cu_seqlens_q=torch.arange(
+                0, (num_seqs + 1) * query_len, query_len, dtype=torch.int32
+            ),
+            max_seqlen_q=query_len,
+            seqused_k=torch.full((num_seqs,), context, dtype=torch.int32),
+            max_seqlen_k=context,
+            softmax_scale=impl.scale,
+            causal=True,
+            alibi_slopes=None,
+            window_size=impl.sliding_window,
+            block_table=block_table[:num_seqs],
+            softcap=0.0,
+            q_descale=None,
+            k_descale=descale,
+            v_descale=descale,
+            sinks=None,
+        )
+    assert _num_aiter_ua_compiles() == compiled
+
+
 @pytest.mark.skipif(not on_mi3xx(), reason="MI300/MI350 ROCm only")
 @pytest.mark.parametrize(
     "shuffle,sliding_window", [(False, None), (False, 16), (True, None)]
