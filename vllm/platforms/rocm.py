@@ -23,6 +23,7 @@ from .interface import DeviceCapability, Platform, PlatformEnum, in_wsl
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.config.compilation import CUDAGraphCaptureDefaults
     from vllm.config.kernel import IrOpPriorityConfig
     from vllm.utils.argparse_utils import FlexibleArgumentParser
     from vllm.v1.attention.backend import AttentionBackend
@@ -233,6 +234,8 @@ _ON_GFX9 = any(arch in _GCN_ARCH for arch in ["gfx90a", "gfx942", "gfx950"])
 _ON_GFX90A = "gfx90a" in _GCN_ARCH
 _ON_GFX942 = "gfx942" in _GCN_ARCH
 _ON_GFX950 = "gfx950" in _GCN_ARCH
+# Default token bound of speculative decode CUDA graphs on gfx950.
+_GFX950_SPEC_DECODE_MAX_CAPTURE_TOKENS = 2048
 _ON_GFX1250 = "gfx1250" in _GCN_ARCH
 
 _ON_CDNA = any(arch in _GCN_ARCH for arch in ["gfx9", "gfx1250"])
@@ -1300,6 +1303,27 @@ class RocmPlatform(Platform):
     @classmethod
     def opaque_attention_op(cls) -> bool:
         return True
+
+    def get_cudagraph_capture_defaults(
+        self, vllm_config: "VllmConfig"
+    ) -> "CUDAGraphCaptureDefaults":
+        from vllm.config.compilation import CUDAGraphCaptureDefaults
+
+        defaults = super().get_cudagraph_capture_defaults(vllm_config)
+        query_len = vllm_config.uniform_decode_query_len
+        if not on_gfx950() or query_len <= 1:
+            return defaults
+        # With speculative decoding each decode request is 1 + K tokens, so the
+        # legacy 512-token grid stops decode graphs at 512 // (1 + K) requests.
+        # A model without a compiled fallback runs wider decode batches eagerly,
+        # where kernel launches rather than GPU work set the step time. Prefill
+        # keeps the legacy limit.
+        return CUDAGraphCaptureDefaults(
+            legacy_max_tokens=defaults.legacy_max_tokens,
+            max_prefill_tokens=defaults.legacy_max_tokens,
+            max_decode_requests=vllm_config.scheduler_config.max_num_seqs,
+            max_decode_tokens=_GFX950_SPEC_DECODE_MAX_CAPTURE_TOKENS,
+        )
 
     @classmethod
     def is_navi(cls) -> bool:
