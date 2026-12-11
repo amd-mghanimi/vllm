@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Attention layer with AiterFlashAttention."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import ClassVar
 
@@ -722,6 +723,267 @@ class AiterFlashAttentionGatherKernel(
 _AITER_FA_GATHER_KERNEL = AiterFlashAttentionGatherKernel()
 
 
+# AITER's unified-attention kernels; warmup compiles them without launching.
+_AITER_UA_KERNELS = (
+    (
+        "aiter.ops.triton._triton_kernels.attention.unified_attention",
+        ("kernel_unified_attention", "reduce_segments"),
+    ),
+    (
+        "aiter.ops.triton._gluon_kernels.gfx950.attention.unified_attention",
+        ("_unified_attention_gluon_kernel",),
+    ),
+)
+
+
+@contextmanager
+def _compile_only(modules=_AITER_UA_KERNELS):
+    """Make launches of these Triton kernels compile without running.
+
+    `JITFunction.run(..., warmup=True)` builds the variant the arguments select
+    (constexprs, integer and pointer specialization) and returns before the
+    launch. Yields False when a kernel cannot be found: the launcher may then
+    call a kernel that would really launch.
+    """
+    import importlib
+
+    patched = []
+    complete = True
+    for module_name, names in modules:
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            complete = False
+            continue
+        for name in names:
+            kernel = getattr(module, name, None)
+            if kernel is None or not hasattr(kernel, "run"):
+                complete = False
+                continue
+
+            def run(*args, _run=kernel.run, **kwargs):
+                kwargs["warmup"] = True
+                return _run(*args, **kwargs)
+
+            kernel.run = run
+            patched.append(kernel)
+    try:
+        yield complete
+    finally:
+        for kernel in patched:
+            del kernel.run
+
+
+class AiterUnifiedAttentionDecodeKernel(
+    VllmJitKernel["AiterUnifiedAttentionDecodeKernel.CompileKey"]
+):
+    """Warm AITER `unified_attention` for every decode batch serving can launch.
+
+    Decodes that the paged kernels can't take (a sliding window, sinks, or more
+    than one query token per request, as in speculative-decoding verification)
+    go to AITER's `unified_attention`. Its launcher picks the kernel, the KV
+    split (`NUM_SEGMENTS_PER_SEQ`) and the tile config from the batch: requests,
+    query tokens and the longest context. Graph capture only reaches short
+    contexts, so eager steps (mixed batches, batches above the capture sizes)
+    met new variants and compiled them while serving, 0.5-1.4 s each.
+
+    The warmup calls the same launcher, with the layer's bound cache views and
+    the argument layout of `AiterFlashAttentionImpl.forward`, over the decode
+    batches the scheduler builds: 1 to `max_num_seqs` requests of equal query
+    length (one token, a draft step, or a verification), and contexts at every
+    power of two (and one past it) up to `max_model_len`, where the launcher's
+    choices change. The kernels compile without launching, so the cost is the
+    compiles plus the launcher's host time per point.
+    """
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        q_dtype: torch.dtype
+        cache_dtype: torch.dtype
+        num_heads: int
+        num_kv_heads: int
+        head_size: int
+        page_size: int
+        sliding_window: tuple[int, int]
+        has_sinks: bool
+        softcap: float
+        dequant: bool
+        k_strides: tuple[int, ...]
+        v_strides: tuple[int, ...]
+        cache_ptr_range: int
+        query_lens: tuple[int, ...]
+        max_num_seqs: int
+        max_model_len: int
+        block_table_width: int
+
+    def __init__(self) -> None:
+        super().__init__()
+        # Tensors a key was read from; the key itself must stay hashable.
+        self._tensors: dict = {}
+
+    def get_warmup_keys(  # type: ignore[override]
+        self,
+        *,
+        layer: torch.nn.Module,
+        model_dtype: torch.dtype,
+        max_query_len: int,
+        max_num_seqs: int,
+        max_model_len: int,
+    ) -> list[CompileKey]:
+        from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+            triton_ptr_range,
+        )
+
+        impl = layer.impl
+        reaches = (
+            impl.sliding_window[0] != -1
+            or impl.sinks is not None
+            or impl.head_size < 64
+            or max_query_len > 1
+        )
+        if (
+            not reaches
+            or layer.kv_cache.numel() == 0
+            or rocm_aiter_ops.is_shuffle_kv_cache_enabled()
+        ):
+            return []
+        key_cache, value_cache = impl._split_kv_cache(layer.kv_cache, use_typed=True)
+        page_size = key_cache.shape[1]
+        key = self.CompileKey(
+            q_dtype=model_dtype,
+            cache_dtype=key_cache.dtype,
+            num_heads=impl.num_heads,
+            num_kv_heads=impl.num_kv_heads,
+            head_size=impl.head_size,
+            page_size=page_size,
+            sliding_window=tuple(impl.sliding_window),
+            has_sinks=impl.sinks is not None,
+            softcap=float(impl.logits_soft_cap),
+            dequant=is_quantized_kv_cache(impl.kv_cache_dtype),
+            k_strides=tuple(key_cache.stride()),
+            v_strides=tuple(value_cache.stride()),
+            cache_ptr_range=triton_ptr_range(key_cache),
+            # Plain decode, a draft step over the drafted slots, and the
+            # target's verification of them.
+            query_lens=tuple(sorted({1, max(1, max_query_len - 1), max_query_len})),
+            max_num_seqs=max_num_seqs,
+            max_model_len=max_model_len,
+            block_table_width=cdiv(max_model_len, page_size),
+        )
+        self._tensors.setdefault(key, (key_cache, value_cache, layer, impl.scale))
+        return [key]
+
+    @staticmethod
+    def context_lengths(max_model_len: int) -> list[int]:
+        lengths = {max_model_len}
+        p = 1
+        while p <= max_model_len:
+            lengths.update((p, p + 1))
+            p *= 2
+        return sorted(n for n in lengths if n <= max_model_len)
+
+    def compile(self, compile_key: CompileKey) -> None:
+        key = compile_key
+        key_cache, value_cache, layer, scale = self._tensors[key]
+        device = key_cache.device
+        max_query_len = max(key.query_lens)
+        max_tokens = key.max_num_seqs * max_query_len
+        query = torch.zeros(
+            max_tokens, key.num_heads, key.head_size, dtype=key.q_dtype, device=device
+        )
+        output = torch.empty_like(query)
+        # Contexts as long as the query: each launch reads one tile.
+        seq_lens = torch.full(
+            (key.max_num_seqs,), max_query_len, dtype=torch.int32, device=device
+        )
+        block_table = torch.zeros(
+            key.max_num_seqs, key.block_table_width, dtype=torch.int32, device=device
+        )
+        sinks = layer.impl.sinks
+        with _compile_only() as complete:
+            if not complete:
+                logger.warning_once(
+                    "Skipping the AITER unified_attention warmup: its kernels "
+                    "were not found where expected."
+                )
+                self._compiled_cache[compile_key] = True
+                return
+            self._sweep(
+                key,
+                key_cache,
+                value_cache,
+                query,
+                output,
+                seq_lens,
+                block_table,
+                sinks,
+                scale,
+                layer,
+            )
+        self._compiled_cache[compile_key] = True
+
+    def _sweep(
+        self,
+        key,
+        key_cache,
+        value_cache,
+        query,
+        output,
+        seq_lens,
+        block_table,
+        sinks,
+        scale,
+        layer,
+    ):
+        from aiter.ops.triton.unified_attention import unified_attention
+
+        device = query.device
+        for query_len in key.query_lens:
+            starts = torch.arange(
+                0,
+                (key.max_num_seqs + 1) * query_len,
+                query_len,
+                dtype=torch.int32,
+                device=device,
+            )
+            for num_seqs in range(1, key.max_num_seqs + 1):
+                descales = (
+                    (
+                        layer._k_scale.expand(num_seqs, key.num_kv_heads),
+                        layer._v_scale.expand(num_seqs, key.num_kv_heads),
+                    )
+                    if key.dequant
+                    else (None, None)
+                )
+                num_tokens = num_seqs * query_len
+                for max_seqlen_k in self.context_lengths(key.max_model_len):
+                    if max_seqlen_k < query_len:
+                        continue
+                    unified_attention(
+                        q=query[:num_tokens],
+                        k=key_cache,
+                        v=value_cache,
+                        out=output[:num_tokens],
+                        cu_seqlens_q=starts[: num_seqs + 1],
+                        max_seqlen_q=query_len,
+                        seqused_k=seq_lens[:num_seqs],
+                        max_seqlen_k=max_seqlen_k,
+                        softmax_scale=scale,
+                        causal=True,
+                        alibi_slopes=None,
+                        window_size=key.sliding_window,
+                        block_table=block_table[:num_seqs],
+                        softcap=key.softcap,
+                        q_descale=None,
+                        k_descale=descales[0],
+                        v_descale=descales[1],
+                        sinks=sinks,
+                    )
+
+
+_AITER_UA_DECODE_KERNEL = AiterUnifiedAttentionDecodeKernel()
+
+
 class AiterFlashAttentionMetadataBuilder(
     AttentionMetadataBuilder[AiterFlashAttentionMetadata]
 ):
@@ -776,6 +1038,13 @@ class AiterFlashAttentionMetadataBuilder(
             if vllm_config.kernel_config.enable_jit_warmup:
                 _AITER_FA_GATHER_KERNEL.register_warmup(
                     layer=layer, model_dtype=self.model_config.dtype
+                )
+                _AITER_UA_DECODE_KERNEL.register_warmup(
+                    layer=layer,
+                    model_dtype=self.model_config.dtype,
+                    max_query_len=max_decode_query_len(vllm_config),
+                    max_num_seqs=vllm_config.scheduler_config.max_num_seqs,
+                    max_model_len=self.model_config.max_model_len,
                 )
                 _AITER_FA_EXTEND_KERNEL.register_warmup(
                     dtype=self.model_config.dtype,
