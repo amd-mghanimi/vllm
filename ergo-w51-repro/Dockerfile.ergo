@@ -1,0 +1,13 @@
+# Base image for every A/B in this folder: the vLLM ROCm nightly at 2ef14f90f plus
+# vllm#71245 at 3ca1f6b (the ROCm Amazon-FMR/Ergo model). #71245 touches Python only,
+# so it is applied to the installed package.
+#
+#   docker build -t ergo-base -f Dockerfile.ergo .
+ARG BASE=vllm/vllm-openai-rocm:nightly-2ef14f90f01ff9db39141c957f6935e6480ea898
+FROM ${BASE}
+COPY vllm-pr-71245-3ca1f6b.diff /tmp/pr.diff
+RUN set -eux; \
+    site="$(python3 -c 'import os, vllm; print(os.path.dirname(os.path.dirname(vllm.__file__)))')"; \
+    cd "$site"; \
+    git apply --include='vllm/*' -p1 /tmp/pr.diff; \
+    python3 -c 'import vllm.models.ergo.amd.model'

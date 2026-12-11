@@ -1,0 +1,13 @@
+diff --git a/vllm/model_executor/layers/fused_moe/moe_output.py b/vllm/model_executor/layers/fused_moe/moe_output.py
+index 23365d4b0..a76d5b7da 100644
+--- a/vllm/model_executor/layers/fused_moe/moe_output.py
++++ b/vllm/model_executor/layers/fused_moe/moe_output.py
+@@ -55,7 +55,7 @@ def route_major_moe_output(
+     skipped = topk_ids < 0
+     if expert_map is not None:
+         skipped |= expert_map[topk_ids.clamp(min=0)] < 0
+-    permuted_idx = permuted_idx.masked_fill(skipped, -1)
++    permuted_idx.masked_fill_(skipped, -1)
+     return UnfinalizedMoEOutput(
+         gemm2_permuted=routes.view(num_tokens * top_k, routes.shape[-1]),
+         expert_weights=topk_weights,

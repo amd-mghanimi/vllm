@@ -1,0 +1,1476 @@
+diff --git a/docs/models/supported_models.md b/docs/models/supported_models.md
+index bcbc5f1dd95f1..96096416158e7 100644
+--- a/docs/models/supported_models.md
++++ b/docs/models/supported_models.md
+@@ -518,6 +518,21 @@ Some models are supported only via the [Transformers modeling backend](#transfor
+ !!! note
+     Currently, the ROCm version of vLLM supports Mistral and Mixtral only for context lengths up to 4096.
+ 
++!!! note
++    On eight AMD Instinct MI350X GPUs, serve the `Amazon-FMR/Ergo` MXFP4 checkpoint
++    with TP8+EP8 using a ROCm build with AITER's CK-Tile ReLU² kernels.
++
++    ```bash
++    VLLM_USE_RUST_FRONTEND=0 VLLM_ROCM_USE_AITER=1 vllm serve Amazon-FMR/Ergo \
++      --tensor-parallel-size 8 --enable-expert-parallel --moe-backend aiter \
++      --attention-backend ROCM_AITER_FA --kv-cache-dtype fp8 \
++      --kv-cache-dtype-skip-layers sliding_window --max-model-len 1M \
++      --reasoning-parser ergo --tool-call-parser ergo --enable-auto-tool-choice
++    ```
++
++    A 1M-token context requires enough GPU memory for the KV cache. Use
++    `--max-model-len auto` to select a context length that fits available memory.
++
+ !!! note
+     Nemotron Labs Diffusion runs masked block diffusion by default. `--diffusion-config` sets `canvas_length` (default: the checkpoint's `block_size`) and `model_options` such as `selection_policy` and `confidence_threshold`; request temperatures are applied as usual. Pass `--hf-overrides '{"ar_mode": true}'` (or select `NemotronLabsDiffusionForCausalLM`) for ordinary autoregressive generation with the same checkpoint.
+ 
+diff --git a/tests/kernels/moe/test_rocm_aiter_moe.py b/tests/kernels/moe/test_rocm_aiter_moe.py
+index ab2050c8d0444..07f16bb423971 100644
+--- a/tests/kernels/moe/test_rocm_aiter_moe.py
++++ b/tests/kernels/moe/test_rocm_aiter_moe.py
+@@ -1254,6 +1254,43 @@ def test_mxfp4_experts_check_accepts_aiter_deployments(
+     assert len(rejections) < len(experts_classes), rejections
+ 
+ 
++@pytest.mark.skipif(not on_gfx950(), reason="gfx950 ROCm only")
++def test_aiter_mxfp4_relu2_selects_bf16_activations(monkeypatch):
++    from tests.kernels.moe.utils import make_dummy_moe_config
++    from vllm._aiter_ops import rocm_aiter_ops
++    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
++    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
++        AiterMxfp4Experts,
++        AiterMxfp4Mxfp8Experts,
++    )
++    from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp4Static
++
++    _assert_aiter_supported()
++    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
++    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
++    _reload_envs()
++    rocm_aiter_ops.refresh_env_variables()
++
++    config = make_dummy_moe_config(
++        num_experts=256,
++        experts_per_token=8,
++        hidden_dim=8192,
++        intermediate_size=2048,
++        activation=MoEActivation.RELU2_NO_MUL,
++    )
++    # The oracle supplies no activation key for either of these two candidates.
++    # The fixed MXFP8 variant still cannot execute gate-only ReLU².
++    supported, reason = AiterMxfp4Experts.is_supported_config(
++        AiterMxfp4Experts, config, kMxfp4Static, None, config.activation_format
++    )
++    assert supported, reason
++    supported, reason = AiterMxfp4Mxfp8Experts.is_supported_config(
++        AiterMxfp4Mxfp8Experts, config, kMxfp4Static, None, config.activation_format
++    )
++    assert not supported
++    assert reason == "AITER ReLU² MXFP4 requires BF16 activations"
++
++
+ @pytest.mark.skipif(not on_gfx950(), reason="gfx950 ROCm only")
+ def test_aiter_fused_moe_mi350_mxfp4_w4a16_accuracy():
+     """The gfx950 AITER MXFP4 W4A16 MoE path should match the dequantized
+diff --git a/tests/plugins_tests/test_endpoint_plugins.py b/tests/plugins_tests/test_endpoint_plugins.py
+index ea14d9ed855cf..fb6c238e6d6cb 100644
+--- a/tests/plugins_tests/test_endpoint_plugins.py
++++ b/tests/plugins_tests/test_endpoint_plugins.py
+@@ -1306,7 +1306,7 @@ async def stop(self, state: State) -> None:
+                 handled.clear()
+ 
+     class _BadSignature(_Blocking):
+-        async def stop(self) -> None:  # type: ignore[override]
++        async def stop(self) -> None:  # ty: ignore[incompatible-method-override]
+             raise AssertionError("a stop without `state` cannot be called")
+ 
+     blocking = _BadSignature if case == "stop_bad_signature" else _Blocking
+diff --git a/vllm/_aiter_ops.py b/vllm/_aiter_ops.py
+index 651bc63c439db..4a2cb9bbab6f4 100644
+--- a/vllm/_aiter_ops.py
++++ b/vllm/_aiter_ops.py
+@@ -2612,6 +2612,8 @@ def get_aiter_activation_type(activation_str: str) -> "ActivationType | None":
+             "gelu": ActivationType.Gelu,
+             "swiglu": ActivationType.Swiglu,
+             "situ": getattr(ActivationType, "Situv2", None),
++            # Gate-only (non-gated) ReLU².
++            "relu2": getattr(ActivationType, "Relu2", None),
+         }
+         return mapping.get(name)
+ 
+diff --git a/vllm/model_executor/layers/fused_moe/experts/rocm_aiter_moe.py b/vllm/model_executor/layers/fused_moe/experts/rocm_aiter_moe.py
+index 2e03040755fdf..aba2f93668f30 100644
+--- a/vllm/model_executor/layers/fused_moe/experts/rocm_aiter_moe.py
++++ b/vllm/model_executor/layers/fused_moe/experts/rocm_aiter_moe.py
+@@ -17,6 +17,7 @@
+     FusedMoEParallelConfig,
+     FusedMoEQuantConfig,
+ )
++from vllm.model_executor.layers.fused_moe.moe_output import route_major_moe_output
+ from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
+     TopKWeightAndReduceNoOP,
+ )
+@@ -281,6 +282,7 @@ def aiter_moe_pads(
+     MoEActivation.SWIGLUOAI: "swiglu",
+     MoEActivation.SWIGLUOAI_UNINTERLEAVE: "swiglu",
+     MoEActivation.SITU: "situ",
++    MoEActivation.RELU2_NO_MUL: "relu2",
+ }
+ 
+ 
+@@ -459,6 +461,9 @@ def rocm_aiter_fused_experts(
+             if rocm_aiter_ops.is_fused_moe_situv2_gate_up_interleaved()
+             else GateMode.SEPARATED.value
+         )
++    elif activation == MoEActivation.RELU2_NO_MUL:
++        # AITER's gate-only ReLU² stage 1 only takes the separated layout.
++        gate_mode = GateMode.SEPARATED.value
+     elif gate_mode_override is not None:
+         gate_mode = gate_mode_override
+     elif activation_interleave is not None:
+@@ -504,6 +509,106 @@ def rocm_aiter_fused_experts(
+     )
+ 
+ 
++def _relu2_routes_block_m(num_routes: int) -> int:
++    # Fastest CK-Tile block_m at Ergo's per-rank shapes on gfx950 (32 of 256
++    # experts, hidden 8192, intermediate 4096); block_m 128 is not supported.
++    return 16 if num_routes < 2048 else 32 if num_routes < 8192 else 64
++
++
++def rocm_aiter_relu2_mxfp4_routes(
++    hidden_states: torch.Tensor,
++    w1: torch.Tensor,
++    w2: torch.Tensor,
++    w1_scale: torch.Tensor,
++    w2_scale: torch.Tensor,
++    topk_ids: torch.Tensor,
++    expert_mask: torch.Tensor | None,
++) -> torch.Tensor:
++    """One unweighted GEMM2 row per route, `[num_tokens * top_k, hidden]`, for
++    gate-only ReLU² MXFP4 experts with bf16 activations.
++
++    Stage 1 runs on the unexpanded input with the top-k sort and writes the
++    `[num_tokens, top_k, intermediate]` activations. Stage 2 runs on them
++    re-sorted as top-1 rows, so it writes each route's row instead of summing
++    the routes. Rows of routes to experts on other ranks stay zero.
++    """
++    from aiter import ActivationType
++    from aiter.fused_moe import (
++        cktile_moe_stage1,
++        cktile_moe_stage2,
++        get_inter_dim,
++        moe_sorting,
++    )
++
++    num_tokens, top_k = topk_ids.shape
++    _, hidden_size, inter_dim = get_inter_dim(w1.shape, w2.shape)
++    num_experts = w1.shape[0] if expert_mask is None else expert_mask.numel()
++    block_m = _relu2_routes_block_m(num_tokens * top_k)
++    topk_ids = topk_ids.to(torch.int32)
++    ones = torch.ones(
++        num_tokens, top_k, dtype=torch.float32, device=hidden_states.device
++    )
++
++    sorted_ids, _, sorted_expert_ids, num_valid_ids, _ = moe_sorting(
++        topk_ids,
++        ones,
++        num_experts,
++        hidden_size,
++        hidden_states.dtype,
++        block_size=block_m,
++        expert_mask=expert_mask,
++        accumulate=False,
++    )
++    act = torch.empty(
++        num_tokens,
++        top_k,
++        inter_dim,
++        dtype=hidden_states.dtype,
++        device=hidden_states.device,
++    )
++    cktile_moe_stage1(
++        hidden_states,
++        w1,
++        w2,
++        sorted_ids,
++        sorted_expert_ids,
++        num_valid_ids,
++        act,
++        top_k,
++        block_m,
++        None,
++        w1_scale,
++        activation=ActivationType.Relu2,
++        dtype=hidden_states.dtype,
++    )
++    # The second sort zeroes `routes`, which stage 2 accumulates into.
++    sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, routes = moe_sorting(
++        topk_ids.view(-1, 1),
++        ones.view(-1, 1),
++        num_experts,
++        hidden_size,
++        hidden_states.dtype,
++        block_size=block_m,
++        expert_mask=expert_mask,
++    )
++    cktile_moe_stage2(
++        act.view(num_tokens * top_k, 1, inter_dim),
++        w1,
++        w2,
++        sorted_ids,
++        sorted_expert_ids,
++        num_valid_ids,
++        routes,
++        1,
++        w2_scale,
++        None,
++        block_m,
++        activation=ActivationType.Relu2,
++        sorted_weights=sorted_weights,
++    )
++    return routes
++
++
+ class AiterExperts(mk.FusedMoEExpertsModular):
+     consumes_expert_mask = True
+ 
+@@ -655,12 +760,56 @@ def apply(
+         else:
+             num_local_tokens = None
+ 
++        num_tokens, top_k = topk_ids.shape
++        hooked = self._uses_post_gemm2_hook(num_tokens)
++        if hooked and apply_router_weight_on_input:
++            raise NotImplementedError(
++                "post_gemm2_hook needs unweighted GEMM2 rows; it does not "
++                "support router weights on the input."
++            )
++        if hooked and self._splits_relu2_routes(
++            hidden_states, activation, a1q_scale, num_local_tokens
++        ):
++            logger.info_once("Running ReLU² MXFP4 routes as split AITER stages.")
++            w1_scale = self.quant_config.w1_scale
++            w2_scale = self.quant_config.w2_scale
++            assert w1_scale is not None and w2_scale is not None
++            routes = rocm_aiter_relu2_mxfp4_routes(
++                hidden_states,
++                w1,
++                w2,
++                w1_scale,
++                w2_scale,
++                topk_ids,
++                expert_map,
++            )
++            self._finalize_routes(routes, topk_weights, topk_ids, expert_map, output)
++            return
++
++        if hooked:
++            # AITER's stage 2 sums the top-k routes. Run every route as its own
++            # top-1 row with weight 1 so that GEMM2 leaves one unweighted row
++            # per route, in route-major order, for the hook to reduce.
++            route_states = hidden_states.repeat_interleave(top_k, dim=0)
++            route_ids = topk_ids.reshape(-1, 1)
++            route_weights = torch.ones(
++                route_ids.shape, dtype=torch.float32, device=route_ids.device
++            )
++            if num_local_tokens is not None:
++                num_local_tokens = num_local_tokens * top_k
++        else:
++            route_states, route_ids, route_weights = (
++                hidden_states,
++                topk_ids,
++                topk_weights,
++            )
++
+         result = rocm_aiter_fused_experts(
+-            hidden_states=hidden_states,
++            hidden_states=route_states,
+             w1=w1,
+             w2=w2,
+-            topk_weights=topk_weights,
+-            topk_ids=topk_ids,
++            topk_weights=route_weights,
++            topk_ids=route_ids,
+             activation=activation,
+             apply_router_weight_on_input=apply_router_weight_on_input,
+             expert_mask=expert_map,
+@@ -673,7 +822,58 @@ def apply(
+             moe_sorting_dispatch_policy=rocm_aiter_ops.get_moe_dispatch_policy(),
+             **self._extra_fused_moe_kwargs(),
+         )
+-        _write_moe_output(output, result)
++        if not hooked:
++            _write_moe_output(output, result)
++            return
++        self._finalize_routes(result, topk_weights, topk_ids, expert_map, output)
++
++    def _splits_relu2_routes(
++        self,
++        hidden_states: torch.Tensor,
++        activation: MoEActivation,
++        a1q_scale: torch.Tensor | None,
++        num_local_tokens: torch.Tensor | None,
++    ) -> bool:
++        """Whether `rocm_aiter_relu2_mxfp4_routes` can produce the hook's
++        per-route rows without expanding the input."""
++        moe = self.moe_config
++        intermediate_is_unpadded = (
++            moe.intermediate_size_per_partition
++            == moe.intermediate_size_per_partition_unpadded
++            if moe.intermediate_pad is None
++            else moe.intermediate_pad == 0
++        )
++        return (
++            activation == MoEActivation.RELU2_NO_MUL
++            and self.quant_config.use_mxfp4_w4a16
++            and self.quant_config.w1_bias is None
++            and self.quant_config.w2_bias is None
++            and a1q_scale is None
++            and num_local_tokens is None
++            and hidden_states.dtype == torch.bfloat16
++            and hidden_states.shape[1] == moe.hidden_dim_unpadded
++            and intermediate_is_unpadded
++        )
++
++    def _finalize_routes(
++        self,
++        routes: torch.Tensor,
++        topk_weights: torch.Tensor,
++        topk_ids: torch.Tensor,
++        expert_map: torch.Tensor | None,
++        output: torch.Tensor,
++    ) -> None:
++        """Hand one unweighted row per route to the post-GEMM2 hook."""
++        num_tokens, top_k = topk_ids.shape
++        unfinalized = route_major_moe_output(
++            routes.view(num_tokens, top_k, -1), topk_weights, topk_ids, None
++        )
++        if expert_map is not None:
++            # AITER takes the 0/1 expert mask, not the -1/local-slot map, so
++            # mark the routes to other ranks here. AITER leaves their rows zero.
++            remote = expert_map[topk_ids.clamp(min=0)] == 0
++            unfinalized.expanded_idx_to_permuted_idx.masked_fill_(remote, -1)
++        self._run_post_gemm2_hook(unfinalized, output)
+ 
+ 
+ class AiterUnquantizedExperts(AiterExperts):
+@@ -844,7 +1044,7 @@ def _supports_quant_scheme(
+     def _uses_fixed_mxfp8(moe_config: FusedMoEConfig) -> bool:
+         """Whether this model defaults to MXFP8 activation."""
+         if (
+-            moe_config.activation == MoEActivation.SITU
++            moe_config.activation in (MoEActivation.SITU, MoEActivation.RELU2_NO_MUL)
+             or moe_config.use_mxfp4_w4a4_dsv4
+         ):
+             return False
+@@ -862,12 +1062,17 @@ def is_supported_config(
+         activation_key: QuantKey | None,
+         activation_format: mk.FusedMoEActivationFormat,
+     ) -> tuple[bool, str | None]:
++        executed_key = cls.executed_activation_key(weight_key, activation_key)
++        if moe_config.activation == MoEActivation.RELU2_NO_MUL:
++            if executed_key is not None or moe_config.in_dtype != torch.bfloat16:
++                return False, "AITER ReLU² MXFP4 requires BF16 activations"
++            if rocm_aiter_ops.get_aiter_activation_type("relu2") is None:
++                return False, "the installed AITER does not provide ReLU²"
+         supported, reason = super().is_supported_config(
+             cls, moe_config, weight_key, activation_key, activation_format
+         )
+         if not supported:
+             return supported, reason
+-        executed_key = cls.executed_activation_key(weight_key, activation_key)
+         # This class also implements the distinct MXFP4-activation backend.
+         if executed_key != kMxfp4Dynamic:
+             fixed_mxfp8 = cls._uses_fixed_mxfp8(moe_config)
+@@ -877,6 +1082,16 @@ def is_supported_config(
+                 return False, "this model or layout keeps its AITER activation policy"
+         return True, None
+ 
++    @staticmethod
++    def _supports_no_act_and_mul() -> bool:
++        return True
++
++    @staticmethod
++    def _supports_activation(activation: MoEActivation) -> bool:
++        return AiterExperts._supports_activation(activation) or (
++            activation == MoEActivation.RELU2_NO_MUL
++        )
++
+     def _extra_fused_moe_kwargs(self) -> dict:
+         return mxfp4_w4a16_extra_kwargs(self.quant_config, self.moe_config)
+ 
+diff --git a/vllm/model_executor/layers/fused_moe/layer.py b/vllm/model_executor/layers/fused_moe/layer.py
+index 3e45cdb029cae..a1f1850e819d7 100644
+--- a/vllm/model_executor/layers/fused_moe/layer.py
++++ b/vllm/model_executor/layers/fused_moe/layer.py
+@@ -310,7 +310,9 @@ def FusedMoEFactory(
+         placement_strategy=vllm_config.parallel_config.expert_placement_strategy,
+         enable_eplb=eplb_state is not None,
+         num_fused_shared_experts=num_fused_shared_experts,
+-        rocm_aiter_enabled=rocm_aiter_ops.is_fused_moe_enabled() and is_act_and_mul,
++        # AITER's only non-gated MoE is the gate-only ReLU² one.
++        rocm_aiter_enabled=rocm_aiter_ops.is_fused_moe_enabled()
++        and (is_act_and_mul or moe_activation == MoEActivation.RELU2_NO_MUL),
+     )
+ 
+     # TODO(bnell): we should not have to create a router if the kernel is
+diff --git a/vllm/model_executor/layers/fused_moe/oracle/mxfp4.py b/vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
+index 75e0280ec6bc0..ffe0bddc8c3f4 100644
+--- a/vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
++++ b/vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
+@@ -611,6 +611,8 @@ def _aiter_deferred_activation_key(
+         computed_key = {"a8w4": kMxfp8Dynamic, "a4w4": kMxfp4Dynamic}.get(
+             rocm_aiter_ops.get_fused_moe_situv2_activation()
+         )
++    elif config.activation == MoEActivation.RELU2_NO_MUL:
++        computed_key = None
+     elif config.use_mxfp4_w4a4_dsv4:
+         computed_key = kMxfp4Dynamic
+     elif (
+@@ -2006,6 +2008,31 @@ def convert_weight_to_mxfp4_moe_kernel_format(
+             w2.is_shuffled = True
+             return (w13, w2, w13_scale, w2_scale, w13_bias, w2_bias)
+ 
++        if activation == MoEActivation.RELU2_NO_MUL:
++            # Gate-only W1 (no gate/up halves): both GEMMs take AITER's
++            # non-gate/up A16W4 layout, as the CK-Tile ReLU² stage 1 expects.
++            from vllm._aiter_ops import rocm_aiter_ops
++
++            fp4_dtype = torch.float4_e2m1fn_x2
++            e8m0_dtype = torch.float8_e8m0fnu
++            w13 = rocm_aiter_ops.shuffle_weight_a16w4(
++                w13_weight.data.view(fp4_dtype), 16, False
++            )
++            w2 = rocm_aiter_ops.shuffle_weight_a16w4(
++                w2_weight.data.view(fp4_dtype), 16, False
++            )
++            w13_scale_raw = w13_weight_scale.data.view(e8m0_dtype)
++            w2_scale_raw = w2_weight_scale.data.view(e8m0_dtype)
++            w13_scale = rocm_aiter_ops.shuffle_scale_a16w4(
++                w13_scale_raw.reshape(-1, w13_scale_raw.shape[-1]), num_experts, False
++            )
++            w2_scale = rocm_aiter_ops.shuffle_scale_a16w4(
++                w2_scale_raw.reshape(-1, w2_scale_raw.shape[-1]), num_experts, False
++            )
++            w13.is_shuffled = True
++            w2.is_shuffled = True
++            return (w13, w2, w13_scale, w2_scale, w13_bias, w2_bias)
++
+         from aiter.ops.shuffle import shuffle_scale as _shuf_s
+         from aiter.ops.shuffle import shuffle_weight as _shuf_w
+ 
+@@ -2446,6 +2473,12 @@ def _mxfp4_quant_keys_for_experts(
+     experts_cls: type[mk.FusedMoEExperts],
+     mxfp4_backend: Mxfp4MoeBackend,
+ ) -> tuple[QuantKey | None, QuantKey | None]:
++    # Both backends use AiterMxfp4Experts but execute different precisions.
++    if mxfp4_backend in (
++        Mxfp4MoeBackend.AITER_MXFP4_BF16,
++        Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
++    ):
++        return kMxfp4Static, _backend_activation_key(mxfp4_backend)
+     for weight_key, activation_key in _MXFP4_SCHEME_CANDIDATES:
+         if experts_cls._supports_quant_scheme(weight_key, activation_key):
+             return weight_key, activation_key
+diff --git a/vllm/models/ergo/__init__.py b/vllm/models/ergo/__init__.py
+index cb1d233e03b59..67c1696365d53 100644
+--- a/vllm/models/ergo/__init__.py
++++ b/vllm/models/ergo/__init__.py
+@@ -1,10 +1,11 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""Ergo: platform-specific implementations live under `nvidia/`; the config
+-and strict thinking are shared."""
++"""Lazy, platform-specific Ergo model entry point."""
+ 
+ from typing import TYPE_CHECKING
+ 
++from vllm.platforms import current_platform
++
+ if TYPE_CHECKING:
+     from .nvidia.model import ErgoForCausalLM
+ 
+@@ -12,8 +13,12 @@
+ 
+ 
+ def __getattr__(name: str):
+-    if name in __all__:
+-        from .nvidia import model
++    if name == "ErgoForCausalLM":
++        if current_platform.is_rocm():
++            from .amd.model import ErgoForCausalLM as AmdErgoForCausalLM
++
++            return AmdErgoForCausalLM
++        from .nvidia.model import ErgoForCausalLM as NvidiaErgoForCausalLM
+ 
+-        return getattr(model, name)
++        return NvidiaErgoForCausalLM
+     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+diff --git a/vllm/models/ergo/amd/__init__.py b/vllm/models/ergo/amd/__init__.py
+new file mode 100644
+index 0000000000000..b2dd99aae91cd
+--- /dev/null
++++ b/vllm/models/ergo/amd/__init__.py
+@@ -0,0 +1,4 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++"""Ergo support for AMD Instinct."""
+diff --git a/vllm/models/ergo/amd/attention.py b/vllm/models/ergo/amd/attention.py
+new file mode 100644
+index 0000000000000..7107bf8556748
+--- /dev/null
++++ b/vllm/models/ergo/amd/attention.py
+@@ -0,0 +1,106 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Ergo attention: GQA with per-head QK RMSNorm; sliding-window layers use
++interleaved RoPE, global layers use no position encoding."""
++
++import torch
++from torch import nn
++
++from vllm import _custom_ops as ops
++from vllm.config import CacheConfig
++from vllm.model_executor.layers.attention import Attention
++from vllm.model_executor.layers.layernorm import RMSNorm
++from vllm.model_executor.layers.linear import (
++    QKVParallelLinear,
++    RowParallelLinear,
++)
++from vllm.model_executor.layers.quantization import QuantizationConfig
++from vllm.model_executor.layers.rotary_embedding import get_rope
++
++from ..configs import ErgoConfig
++
++
++class ErgoAttention(nn.Module):
++    def __init__(
++        self,
++        config: ErgoConfig,
++        layer_id: int,
++        cache_config: CacheConfig | None,
++        quant_config: QuantizationConfig | None,
++        prefix: str,
++    ) -> None:
++        super().__init__()
++        self.head_dim = config.head_dim
++        self.eps = config.rms_norm_eps
++        is_local = config.is_local_layer(layer_id)
++        self.wqkv = QKVParallelLinear(
++            config.hidden_size,
++            config.head_dim,
++            config.num_attention_heads,
++            config.num_key_value_heads,
++            bias=False,
++            quant_config=quant_config,
++            prefix=f"{prefix}.wqkv",
++        )
++        self.wo = RowParallelLinear(
++            config.num_attention_heads * config.head_dim,
++            config.hidden_size,
++            bias=False,
++            quant_config=quant_config,
++            prefix=f"{prefix}.wo",
++        )
++        self.q_size = self.wqkv.num_heads * self.head_dim
++        self.kv_size = self.wqkv.num_kv_heads * self.head_dim
++        self.q_norm = RMSNorm(config.head_dim, config.rms_norm_eps, dtype=torch.float32)
++        self.k_norm = RMSNorm(config.head_dim, config.rms_norm_eps, dtype=torch.float32)
++        self.rotary_emb = (
++            get_rope(
++                config.head_dim,
++                max_position=config.max_position_embeddings,
++                is_neox_style=False,
++                rope_parameters={
++                    "rope_type": "default",
++                    "rope_theta": config.rope_theta,
++                },
++                # fp32 cos/sin and rotation, as in the reference implementation.
++                dtype=torch.float32,
++            )
++            if is_local
++            else None
++        )
++        scale = config.head_dim**-0.5
++        if not is_local and config.global_attention_scale is not None:
++            scale *= config.global_attention_scale
++        self.attn = Attention(
++            self.wqkv.num_heads,
++            config.head_dim,
++            scale,
++            num_kv_heads=self.wqkv.num_kv_heads,
++            cache_config=cache_config,
++            quant_config=quant_config,
++            # vLLM's window counts the current token.
++            per_layer_sliding_window=config.local_attention_window
++            if is_local
++            else None,
++            prefix=f"{prefix}.attn",
++        )
++
++    def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
++        qkv, _ = self.wqkv(x)
++        rope = self.rotary_emb
++        ops.fused_qk_norm_rope(
++            qkv,
++            self.wqkv.num_heads,
++            self.wqkv.num_kv_heads,
++            self.wqkv.num_kv_heads,
++            self.head_dim,
++            self.eps,
++            self.q_norm.weight,
++            self.k_norm.weight,
++            None if rope is None else rope.cos_sin_cache,
++            False,
++            None if rope is None else positions,
++        )
++        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
++        output, _ = self.wo(self.attn(q, k, v))
++        return output
+diff --git a/vllm/models/ergo/amd/model.py b/vllm/models/ergo/amd/model.py
+new file mode 100644
+index 0000000000000..4ffd0b502f0be
+--- /dev/null
++++ b/vllm/models/ergo/amd/model.py
+@@ -0,0 +1,255 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Ergo MoE text model.
++
++The residual stream stays in fp32 and is rounded to the model dtype only at
++projection inputs. Module names follow the checkpoint.
++"""
++
++from collections.abc import Iterable
++
++import torch
++from torch import nn
++
++from vllm.config import VllmConfig
++from vllm.model_executor.layers.layernorm import RMSNorm
++from vllm.model_executor.layers.logits_processor import LogitsProcessor
++from vllm.model_executor.layers.vocab_parallel_embedding import (
++    ParallelLMHead,
++    VocabParallelEmbedding,
++)
++from vllm.model_executor.models.interfaces import (
++    EagleModelMixin,
++    MixtureOfExperts,
++    SupportsEagle3,
++)
++from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
++from vllm.sequence import IntermediateTensors
++
++from ..configs import ErgoConfig
++from .attention import ErgoAttention
++from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
++from .norm import ErgoResidual
++from .ops.norm import residual_norm
++
++
++class ErgoDecoderLayer(nn.Module):
++    def __init__(
++        self,
++        vllm_config: VllmConfig,
++        layer_id: int,
++        prefix: str,
++    ) -> None:
++        super().__init__()
++        config: ErgoConfig = vllm_config.model_config.hf_config
++        hidden_size = config.hidden_size
++        eps = config.rms_norm_eps
++        quant_config = vllm_config.quant_config
++        linear_quant_config = non_expert_linear_quant_config(quant_config)
++        self.attention_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
++        self.attention = ErgoAttention(
++            config,
++            layer_id,
++            vllm_config.cache_config,
++            linear_quant_config,
++            prefix=f"{prefix}.attention",
++        )
++        self.post_attention_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
++        self.post_attention_residual = ErgoResidual(hidden_size)
++        self.ffn_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
++        self.feed_forward: nn.Module
++        if not config.num_experts:
++            raise NotImplementedError("Dense Ergo models are not supported yet")
++        if config.is_moe_layer(layer_id):
++            self.feed_forward = ErgoMoE(
++                vllm_config,
++                config,
++                prefix=f"{prefix}.feed_forward",
++            )
++        else:
++            self.feed_forward = ErgoMLP(
++                config,
++                linear_quant_config,
++                prefix=f"{prefix}.feed_forward",
++            )
++        self.post_ffn_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
++        self.post_ffn_residual = ErgoResidual(hidden_size)
++
++    def forward(
++        self,
++        positions: torch.Tensor,
++        residual: torch.Tensor,
++        attention_input: torch.Tensor,
++        next_norm: RMSNorm,
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        """Takes the normed attention input, returns the new residual and the
++        input of `next_norm`'s projection (the next block or the head)."""
++        residual, ffn_input = residual_norm(
++            self.attention(positions, attention_input),
++            residual,
++            self.post_attention_norm.weight,
++            self.post_attention_residual.branch_coefficient,
++            self.post_attention_residual.residual_coefficient,
++            self.ffn_norm.weight,
++            self.post_attention_norm.variance_epsilon,
++        )
++        shared = shared_scale = None
++        if isinstance(self.feed_forward, ErgoMoE):
++            ffn_output, shared = self.feed_forward(ffn_input)
++            shared_scale = self.feed_forward.shared_expert_output_norm.scale
++        else:
++            ffn_output = self.feed_forward(ffn_input)
++        return residual_norm(
++            ffn_output,
++            residual,
++            self.post_ffn_norm.weight,
++            self.post_ffn_residual.branch_coefficient,
++            self.post_ffn_residual.residual_coefficient,
++            next_norm.weight,
++            self.post_ffn_norm.variance_epsilon,
++            shared=shared,
++            shared_scale=shared_scale,
++        )
++
++
++class ErgoModel(nn.Module, EagleModelMixin):
++    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
++        super().__init__()
++        config: ErgoConfig = vllm_config.model_config.hf_config
++        self.config = config
++        self.dtype = vllm_config.model_config.dtype
++        self.start_layer = 0
++        self.end_layer = config.num_hidden_layers
++        self.embed_tokens = VocabParallelEmbedding(
++            config.vocab_size,
++            config.hidden_size,
++            params_dtype=torch.float32,
++            prefix=f"{prefix}.embed_tokens",
++        )
++        self.layers = nn.ModuleList(
++            ErgoDecoderLayer(
++                vllm_config,
++                layer_id,
++                prefix=f"{prefix}.layers.{layer_id}",
++            )
++            for layer_id in range(config.num_hidden_layers)
++        )
++        self.norm = RMSNorm(
++            config.hidden_size, config.rms_norm_eps, dtype=torch.float32
++        )
++
++    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
++        return self.embed_tokens(input_ids)
++
++    def forward(
++        self,
++        input_ids: torch.Tensor | None,
++        positions: torch.Tensor,
++        inputs_embeds: torch.Tensor | None = None,
++    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
++        if inputs_embeds is None:
++            assert input_ids is not None
++            inputs_embeds = self.embed_input_ids(input_ids)
++        residual = inputs_embeds.float()
++        hidden_states = self.layers[0].attention_norm(residual).to(self.dtype)
++        aux_hidden_states: list[torch.Tensor] = []
++        for layer_id, layer in enumerate(self.layers):
++            # The aux state of layer i is the output of layer i - 1.
++            if layer_id in self.aux_hidden_state_layers:
++                aux_hidden_states.append(residual.to(self.dtype))
++            next_norm = (
++                self.layers[layer_id + 1].attention_norm
++                if layer_id + 1 < len(self.layers)
++                else self.norm
++            )
++            residual, hidden_states = layer(
++                positions, residual, hidden_states, next_norm
++            )
++        if aux_hidden_states:
++            return hidden_states, aux_hidden_states
++        return hidden_states
++
++
++class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
++    hf_to_vllm_mapper = WeightsMapper(
++        orig_to_new_prefix={
++            "tok_embeddings.": "model.embed_tokens.",
++            "layers.": "model.layers.",
++            "norm.": "model.norm.",
++            "output.": "lm_head.",
++        },
++        orig_to_new_suffix={
++            ".gate_kernel": ".gate.weight",
++            ".shared_up_proj": ".shared_up_proj.weight",
++            ".shared_down_proj": ".shared_down_proj.weight",
++            ".expert_output_norm.scale": (
++                ".experts.routed_experts.expert_output_norm_scale"
++            ),
++        },
++    )
++
++    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
++        super().__init__()
++        config: ErgoConfig = vllm_config.model_config.hf_config
++        self.config = config
++        self.model = ErgoModel(vllm_config=vllm_config, prefix=f"{prefix}model")
++        self.lm_head = ParallelLMHead(
++            config.vocab_size,
++            config.hidden_size,
++            prefix=f"{prefix}lm_head",
++        )
++        self.logits_processor = LogitsProcessor(config.vocab_size)
++
++        moe_ffns = [m for m in self.modules() if isinstance(m, ErgoMoE)]
++        self.moe_layers = [m.experts for m in moe_ffns]
++        example = moe_ffns[0]
++        self.num_moe_layers = len(moe_ffns)
++        self.num_expert_groups = 1
++        self.num_logical_experts = example.n_logical_experts
++        self.num_physical_experts = example.n_physical_experts
++        self.num_local_physical_experts = example.n_local_physical_experts
++        self.num_routed_experts = example.n_logical_experts
++        # The shared expert is never a routed (EPLB) expert slot.
++        self.num_shared_experts = 0
++        self.num_redundant_experts = example.n_redundant_experts
++
++    def update_physical_experts_metadata(
++        self,
++        num_physical_experts: int,
++        num_local_physical_experts: int,
++    ) -> None:
++        raise NotImplementedError("Ergo does not support elastic EP.")
++
++    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
++        return self.model.embed_input_ids(input_ids)
++
++    def forward(
++        self,
++        input_ids: torch.Tensor | None,
++        positions: torch.Tensor,
++        intermediate_tensors: IntermediateTensors | None = None,
++        inputs_embeds: torch.Tensor | None = None,
++    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
++        return self.model(input_ids, positions, inputs_embeds)
++
++    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
++        return self.logits_processor(self.lm_head, hidden_states)
++
++    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        """This TP rank's vocab shard of `compute_logits`, not gathered."""
++        return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
++
++    @staticmethod
++    def _transpose_in_out(
++        weights: Iterable[tuple[str, torch.Tensor]],
++    ) -> Iterable[tuple[str, torch.Tensor]]:
++        # The router and shared-expert weights are stored `[in, out]`.
++        for name, weight in weights:
++            if name.endswith((".gate_kernel", ".shared_up_proj", ".shared_down_proj")):
++                weight = weight.t()
++            yield name, weight
++
++    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
++        return AutoWeightsLoader(self).load_weights(
++            self._transpose_in_out(weights), mapper=self.hf_to_vllm_mapper
++        )
+diff --git a/vllm/models/ergo/amd/moe.py b/vllm/models/ergo/amd/moe.py
+new file mode 100644
+index 0000000000000..5685289415105
+--- /dev/null
++++ b/vllm/models/ergo/amd/moe.py
+@@ -0,0 +1,311 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Ergo feed-forward layers: the dense ReLU² MLP and the MoE with a per-expert
++output RMSNorm before the top-k sum, plus a shared expert."""
++
++from collections.abc import Iterable
++
++import torch
++from torch import nn
++
++from vllm.config import VllmConfig
++from vllm.distributed.communication_op import (
++    tensor_model_parallel_all_gather,
++    tensor_model_parallel_all_reduce,
++)
++from vllm.distributed.eplb.eplb_state import EplbState
++from vllm.model_executor.layers.activation import ReLUSquaredActivation
++from vllm.model_executor.layers.fused_moe import (
++    FusedMoEFactory,
++    MoERunner,
++    RoutedScaleMode,
++)
++from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
++    AiterMxfp4Experts,
++)
++from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
++from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
++from vllm.model_executor.layers.fused_moe.post_expert_norm import (
++    fused_post_expert_finalize,
++)
++from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
++from vllm.model_executor.layers.linear import (
++    ColumnParallelLinear,
++    RowParallelLinear,
++)
++from vllm.model_executor.layers.quantization import QuantizationConfig
++from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
++from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
++from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
++from vllm.model_executor.model_loader.weight_utils import default_weight_loader
++from vllm.model_executor.models.utils import sequence_parallel_chunk
++from vllm.model_executor.utils import set_weight_attrs
++
++from ..configs import ErgoConfig
++from .norm import ErgoNormScale
++from .ops.moe import pack_routes
++
++
++def non_expert_linear_quant_config(
++    quant_config: QuantizationConfig | None,
++) -> QuantizationConfig | None:
++    """Pre-quantized Ergo MXFP8 checkpoints only quantize routed experts;
++    attention, dense FFN and shared-expert linears stay BF16 even though
++    `config.json` omits `ignored_layers`."""
++    if isinstance(quant_config, ModelOptMxFp8Config):
++        return None
++    return quant_config
++
++
++class ErgoMLP(nn.Module):
++    """Dense ReLU² FFN of the leading layers of MoE models."""
++
++    def __init__(
++        self,
++        config: ErgoConfig,
++        quant_config: QuantizationConfig | None,
++        prefix: str,
++    ) -> None:
++        super().__init__()
++        assert config.first_dense_intermediate_size is not None
++        self.up = ColumnParallelLinear(
++            config.hidden_size,
++            config.first_dense_intermediate_size,
++            bias=False,
++            quant_config=quant_config,
++            prefix=f"{prefix}.up",
++        )
++        self.down = RowParallelLinear(
++            config.first_dense_intermediate_size,
++            config.hidden_size,
++            bias=False,
++            quant_config=quant_config,
++            prefix=f"{prefix}.down",
++        )
++        self.act_fn = ReLUSquaredActivation()
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        up, _ = self.up(x)
++        output, _ = self.down(self.act_fn(up))
++        return output
++
++
++class ErgoMoE(nn.Module):
++    """Sigmoid-routed ReLU² experts plus a tensor-parallel shared expert.
++    Each expert's output is RMS-normalized with its own scale before the
++    weighted sum."""
++
++    def __init__(
++        self,
++        vllm_config: VllmConfig,
++        config: ErgoConfig,
++        prefix: str,
++    ) -> None:
++        super().__init__()
++        hidden_size = config.hidden_size
++        num_experts = config.num_experts
++        assert config.moe_intermediate_size is not None
++        assert config.shared_intermediate_size is not None
++        if not config.moe_expert_output_rms_norm:
++            raise ValueError("Ergo requires moe_expert_output_rms_norm=true")
++        self.eps = config.rms_norm_eps
++        parallel_config = vllm_config.parallel_config
++        self.is_sequence_parallel = parallel_config.use_sequence_parallel_moe
++        enable_eplb = parallel_config.enable_eplb
++        if parallel_config.enable_elastic_ep:
++            # A reconfigured experts kernel would drop the per-expert norm hook.
++            raise NotImplementedError("Ergo does not support elastic EP yet.")
++        self.n_logical_experts = num_experts
++        self.n_redundant_experts = (
++            parallel_config.eplb_config.num_redundant_experts if enable_eplb else 0
++        )
++        self.n_physical_experts = num_experts + self.n_redundant_experts
++        self.top_k = config.num_experts_per_tok
++        self.routed_scaling_factor = config.moe_routed_scaling_factor or 1.0
++        is_prequant_experts = isinstance(
++            vllm_config.quant_config, (Mxfp4Config, ModelOptMxFp8Config)
++        )
++
++        self.gate = GateLinear(
++            hidden_size,
++            num_experts,
++            out_dtype=torch.float32,
++            params_dtype=torch.bfloat16,
++            prefix=f"{prefix}.gate",
++        )
++        self.router_bias = nn.Parameter(
++            torch.empty(num_experts, dtype=torch.float32), requires_grad=False
++        )
++        self.experts: MoERunner = FusedMoEFactory(
++            num_experts=num_experts,
++            top_k=self.top_k,
++            hidden_size=hidden_size,
++            intermediate_size=config.moe_intermediate_size,
++            renormalize=True,
++            quant_config=vllm_config.quant_config,
++            prefix=f"{prefix}.experts",
++            scoring_func="sigmoid",
++            e_score_correction_bias=self.router_bias,
++            routed_scaling_factor=self.routed_scaling_factor,
++            routed_scale_mode=RoutedScaleMode.ROUTER,
++            activation="relu2_no_mul",
++            is_sequence_parallel=self.is_sequence_parallel,
++            ckpt_names=("up_proj", "down_proj", None),
++            router_logits_dtype=torch.float32,
++            enable_eplb=enable_eplb,
++            num_redundant_experts=self.n_redundant_experts,
++            # The reference runs its MXFP8 and MXFP4 experts on MXFP8
++            # activations.
++            qat_activation_key=kMxfp8Dynamic if is_prequant_experts else None,
++            # Pre-quantized experts are stored `[E, out, in]`, others `[E, in, out]`.
++            is_fused_checkpoint_transposed=not is_prequant_experts,
++        )
++        routed_experts = self.experts.routed_experts
++        moe_parallel = routed_experts.moe_config.moe_parallel_config
++        # Without EP the experts are TP-sharded and their rows partial: the
++        # hook all-reduces them with the shared expert's before the norm.
++        self.tp_experts = moe_parallel.tp_size > 1
++        if self.tp_experts:
++            if moe_parallel.dp_size > 1 or self.is_sequence_parallel:
++                raise NotImplementedError(
++                    "Ergo's TP-sharded experts need DP=1 without sequence "
++                    "parallelism; enable expert parallelism instead."
++                )
++            routed_experts.moe_config.skip_final_all_reduce = True
++        self._tp_shared: torch.Tensor | None = None
++        self.n_local_physical_experts = routed_experts.local_num_experts
++        # Logical expert of each local slot in the initial EPLB arrangement.
++        physical_to_logical = EplbState.build_initial_global_physical_to_logical_map(
++            num_experts, self.n_redundant_experts
++        )
++        expert_map = self._expert_slot_map
++        local_physical = (
++            range(self.n_physical_experts)
++            if expert_map is None
++            # Remote experts (-1) sort first, then local slots in order.
++            else expert_map.argsort()[-self.n_local_physical_experts :].tolist()
++        )
++        local_logical = [physical_to_logical[p] for p in local_physical]
++        # One row per local expert slot, on the routed experts so that EPLB
++        # moves it with the expert weights.
++        expert_output_norm_scale = nn.Parameter(
++            torch.empty(
++                self.n_local_physical_experts, hidden_size, dtype=torch.float32
++            ),
++            requires_grad=False,
++        )
++        set_weight_attrs(
++            expert_output_norm_scale,
++            {
++                "weight_loader": lambda param, weight: default_weight_loader(
++                    param, weight[local_logical]
++                )
++            },
++        )
++        routed_experts.register_parameter(
++            "expert_output_norm_scale", expert_output_norm_scale
++        )
++        # TP-sharded: its output is reduced before the norm, which needs
++        # whole rows, together with the routes' when the experts are too.
++        linear_quant_config = non_expert_linear_quant_config(vllm_config.quant_config)
++        self.shared_up_proj = ColumnParallelLinear(
++            hidden_size,
++            config.shared_intermediate_size,
++            bias=False,
++            quant_config=linear_quant_config,
++            prefix=f"{prefix}.shared_up_proj",
++        )
++        self.shared_down_proj = RowParallelLinear(
++            config.shared_intermediate_size,
++            hidden_size,
++            bias=False,
++            reduce_results=not self.tp_experts,
++            quant_config=linear_quant_config,
++            prefix=f"{prefix}.shared_down_proj",
++        )
++        self.shared_act_fn = ReLUSquaredActivation()
++        self.shared_expert_output_norm = ErgoNormScale(hidden_size)
++
++    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
++        params = dict(self.named_parameters())
++        loaded: set[str] = set()
++        for name, weight in weights:
++            if name.startswith(("up_proj", "down_proj")):
++                # Stacked `[E, ...]` routed experts and their scales.
++                experts_loaded = self.experts.load_weights([(name, weight)])
++                loaded.update(f"experts.{n}" for n in experts_loaded)
++                continue
++            param = params[name]
++            getattr(param, "weight_loader", default_weight_loader)(param, weight)
++            loaded.add(name)
++        return loaded
++
++    def process_weights_after_loading(self) -> None:
++        quant_method = self.experts.routed_experts.quant_method
++        moe_kernel = getattr(quant_method, "moe_kernel", None)
++        experts = None if moe_kernel is None else moe_kernel.fused_experts
++        if not isinstance(experts, (AiterMxfp4Experts, TritonExperts)):
++            raise NotImplementedError(
++                "Ergo needs an expert backend with unweighted GEMM2 rows; got "
++                f"{type(experts).__name__} from {type(quant_method).__name__}."
++            )
++        if isinstance(experts, AiterMxfp4Experts) and self.tp_experts:
++            raise NotImplementedError(
++                "Ergo's AITER MXFP4 experts must use expert parallelism "
++                "when serving on multiple ranks."
++            )
++        experts.post_gemm2_hook = self._finalize_routes
++
++    @property
++    def _expert_slot_map(self) -> torch.Tensor | None:
++        # AITER consumes a mask, but expert RMSNorm needs the local slot IDs.
++        return self.experts.routed_experts._expert_map
++
++    def _finalize_routes(
++        self, unfinalized: UnfinalizedMoEOutput, output: torch.Tensor
++    ) -> None:
++        routed_experts = self.experts.routed_experts
++        routed = unfinalized.gemm2_permuted
++        permuted_idx: torch.Tensor | None = unfinalized.expanded_idx_to_permuted_idx
++        if self.tp_experts:
++            assert self._tp_shared is not None
++            rows = tensor_model_parallel_all_reduce(
++                pack_routes(routed, permuted_idx, self._tp_shared)
++            )
++            self._tp_shared = rows[-1]
++            routed, permuted_idx = rows[:-1].transpose(0, 1), None
++        fused_post_expert_finalize(
++            routed,
++            routed_experts.expert_output_norm_scale,
++            unfinalized.expert_weights,
++            self.eps,
++            0.0,
++            False,
++            output,
++            topk_ids=unfinalized.topk_ids,
++            expert_map=self._expert_slot_map,
++            permuted_idx=permuted_idx,
++            round_routes=True,
++        )
++
++    def _shared_expert(self, x: torch.Tensor) -> torch.Tensor:
++        """The TP-sharded shared expert before its norm, on the rows of `x`."""
++        up, _ = self.shared_up_proj(x)
++        shared, _ = self.shared_down_proj(self.shared_act_fn(up))
++        return shared
++
++    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++        """The routed output and the shared expert's output before its norm,
++        which the block boundary applies."""
++        shared = self._shared_expert(x)
++        # The hook swaps the partial shared row for the reduced one.
++        self._tp_shared = shared if self.tp_experts else None
++        num_tokens = x.shape[0]
++        routed_input = sequence_parallel_chunk(x) if self.is_sequence_parallel else x
++        router_logits, _ = self.gate(routed_input)
++        routed = self.experts(hidden_states=routed_input, router_logits=router_logits)
++        if self.is_sequence_parallel:
++            routed = tensor_model_parallel_all_gather(routed, 0)[:num_tokens]
++        if self.tp_experts:
++            shared, self._tp_shared = self._tp_shared, None
++        return routed, shared
+diff --git a/vllm/models/ergo/amd/norm.py b/vllm/models/ergo/amd/norm.py
+new file mode 100644
+index 0000000000000..72b2a5eda5961
+--- /dev/null
++++ b/vllm/models/ergo/amd/norm.py
+@@ -0,0 +1,41 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Ergo norm weights: checkpoint `.scale` weights and the gated residual
++coefficients."""
++
++import torch
++from torch import nn
++
++
++class ErgoNormScale(nn.Module):
++    """A norm weight stored under the checkpoint's `<name>.scale`."""
++
++    def __init__(self, *shape: int) -> None:
++        super().__init__()
++        self.scale = nn.Parameter(torch.empty(shape, dtype=torch.float32))
++
++
++class ErgoResidual(nn.Module):
++    """Coefficients of `sigmoid(s) * branch + sqrt(1 - sigmoid(s)²) * residual`,
++    which `residual_norm` applies."""
++
++    def __init__(self, hidden_size: int) -> None:
++        super().__init__()
++        self.scale = nn.Parameter(torch.empty(hidden_size, dtype=torch.float32))
++        self.register_buffer(
++            "branch_coefficient", torch.empty(hidden_size), persistent=False
++        )
++        self.register_buffer(
++            "residual_coefficient", torch.empty(hidden_size), persistent=False
++        )
++
++    def process_weights_after_loading(self) -> None:
++        scale = self.scale.data.float()
++        sigmoid = torch.sigmoid(scale)
++        self.branch_coefficient = sigmoid
++        # The large-scale form avoids the cancellation in 1 - sigmoid².
++        self.residual_coefficient = torch.where(
++            scale < 1.0,
++            torch.sqrt(1.0 - sigmoid * sigmoid),
++            sigmoid * torch.sqrt(2.0 * torch.exp(-scale) + torch.exp(-2.0 * scale)),
++        )
+diff --git a/vllm/models/ergo/amd/ops/__init__.py b/vllm/models/ergo/amd/ops/__init__.py
+new file mode 100644
+index 0000000000000..208f01a7cb5ee
+--- /dev/null
++++ b/vllm/models/ergo/amd/ops/__init__.py
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+diff --git a/vllm/models/ergo/amd/ops/moe.py b/vllm/models/ergo/amd/ops/moe.py
+new file mode 100644
+index 0000000000000..3e2925a02e065
+--- /dev/null
++++ b/vllm/models/ergo/amd/ops/moe.py
+@@ -0,0 +1,56 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Ergo MoE under TP: pack each token's partial route rows and shared-expert
++row densely, so one all-reduce yields whole rows for the per-expert norm."""
++
++import torch
++
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def _pack_routes_kernel(
++    rows_ptr,
++    idx_ptr,
++    shared_ptr,
++    out_ptr,
++    num_tokens,
++    K,
++    H,
++    BLOCK_H: tl.constexpr,
++):
++    t = tl.program_id(0).to(tl.int64)
++    k = tl.program_id(1)
++    offs = tl.arange(0, BLOCK_H)
++    mask = offs < H
++    if k < K:
++        row = tl.load(idx_ptr + t * K + k).to(tl.int64)
++        x = tl.load(rows_ptr + row * H + offs, mask=mask & (row >= 0), other=0.0)
++    else:
++        x = tl.load(shared_ptr + t * H + offs, mask=mask)
++    tl.store(out_ptr + (k * num_tokens + t) * H + offs, x, mask=mask)
++
++
++def pack_routes(
++    rows: torch.Tensor, permuted_idx: torch.Tensor, shared: torch.Tensor
++) -> torch.Tensor:
++    """`[K + 1, T, H]`: `rows[permuted_idx[t, k]]` (zero for `-1`) for each
++    route, then `shared[t]`."""
++    num_tokens, K = permuted_idx.shape
++    H = shared.shape[-1]
++    assert rows.stride(-1) == 1 and rows.stride(0) == H
++    assert permuted_idx.is_contiguous() and shared.is_contiguous()
++    out = shared.new_empty(K + 1, num_tokens, H)
++    if num_tokens:
++        _pack_routes_kernel[(num_tokens, K + 1)](
++            rows,
++            permuted_idx,
++            shared,
++            out,
++            num_tokens,
++            K,
++            H,
++            BLOCK_H=triton.next_power_of_2(H),
++            num_warps=8,
++        )
++    return out
+diff --git a/vllm/models/ergo/amd/ops/norm.py b/vllm/models/ergo/amd/ops/norm.py
+new file mode 100644
+index 0000000000000..9914b72487ab5
+--- /dev/null
++++ b/vllm/models/ergo/amd/ops/norm.py
+@@ -0,0 +1,144 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Ergo sublayer boundary: shared-expert add, post-norm, gated residual mix and
++the next projection's input norm in one kernel."""
++
++import torch
++
++from vllm.triton_utils import tl, triton
++from vllm.utils.torch_utils import direct_register_custom_op
++
++
++@triton.jit
++def _residual_norm_kernel(
++    branch_ptr,
++    shared_ptr,
++    shared_scale_ptr,
++    post_weight_ptr,
++    branch_coef_ptr,
++    residual_coef_ptr,
++    residual_ptr,
++    next_weight_ptr,
++    residual_out_ptr,
++    next_input_ptr,
++    hidden_size,
++    eps,
++    HAS_SHARED: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    row = tl.program_id(0).to(tl.int64)
++    cols = tl.arange(0, BLOCK)
++    mask = cols < hidden_size
++    offs = row * hidden_size + cols
++    branch = tl.load(branch_ptr + offs, mask=mask, other=0.0).to(tl.float32)
++    if HAS_SHARED:
++        shared = tl.load(shared_ptr + offs, mask=mask, other=0.0).to(tl.float32)
++        shared_scale = tl.load(shared_scale_ptr + cols, mask=mask, other=0.0)
++        rms = tl.sqrt(tl.sum(shared * shared, axis=0) / hidden_size + eps)
++        shared = (shared / rms * shared_scale).to(tl.bfloat16).to(tl.float32)
++        branch = (branch + shared).to(tl.bfloat16).to(tl.float32)
++    post_weight = tl.load(post_weight_ptr + cols, mask=mask, other=0.0)
++    rstd = tl.rsqrt(tl.sum(branch * branch, axis=0) / hidden_size + eps)
++    branch = branch * rstd * post_weight
++    residual = tl.load(residual_ptr + offs, mask=mask, other=0.0)
++    branch_coef = tl.load(branch_coef_ptr + cols, mask=mask, other=0.0)
++    residual_coef = tl.load(residual_coef_ptr + cols, mask=mask, other=0.0)
++    residual = branch_coef * branch + residual_coef * residual
++    tl.store(residual_out_ptr + offs, residual, mask=mask)
++    next_weight = tl.load(next_weight_ptr + cols, mask=mask, other=0.0)
++    rstd = tl.rsqrt(tl.sum(residual * residual, axis=0) / hidden_size + eps)
++    tl.store(
++        next_input_ptr + offs,
++        (residual * rstd * next_weight).to(next_input_ptr.dtype.element_ty),
++        mask=mask,
++    )
++
++
++def _residual_norm_impl(
++    branch: torch.Tensor,
++    shared: torch.Tensor | None,
++    shared_scale: torch.Tensor | None,
++    post_weight: torch.Tensor,
++    branch_coef: torch.Tensor,
++    residual_coef: torch.Tensor,
++    residual: torch.Tensor,
++    next_weight: torch.Tensor,
++    eps: float,
++    residual_out: torch.Tensor,
++    next_input: torch.Tensor,
++) -> None:
++    num_tokens, hidden_size = residual.shape
++    if num_tokens == 0:
++        return
++    _residual_norm_kernel[(num_tokens,)](
++        branch,
++        shared,
++        shared_scale,
++        post_weight,
++        branch_coef,
++        residual_coef,
++        residual,
++        next_weight,
++        residual_out,
++        next_input,
++        hidden_size,
++        eps,
++        HAS_SHARED=shared is not None,
++        BLOCK=triton.next_power_of_2(hidden_size),
++        num_warps=16,
++    )
++
++
++def _residual_norm_fake(*args, **kwargs) -> None:
++    return None
++
++
++direct_register_custom_op(
++    op_name="ergo_amd_residual_norm",
++    op_func=_residual_norm_impl,
++    mutates_args=["residual_out", "next_input"],
++    fake_impl=_residual_norm_fake,
++)
++
++
++def residual_norm(
++    branch: torch.Tensor,
++    residual: torch.Tensor,
++    post_weight: torch.Tensor,
++    branch_coef: torch.Tensor,
++    residual_coef: torch.Tensor,
++    next_weight: torch.Tensor,
++    eps: float,
++    shared: torch.Tensor | None = None,
++    shared_scale: torch.Tensor | None = None,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """One Ergo sublayer boundary, per row and in fp32:
++
++    `branch = rms_norm(bf16(branch + bf16(shared / rms(shared) * shared_scale)))`
++    (the shared term only when given), `residual = branch_coef * branch *
++    post_weight + residual_coef * residual`, and the next projection input
++    `bf16(rms_norm(residual) * next_weight)`.
++
++    Returns:
++        The new fp32 residual and the next projection input in `branch`'s
++        dtype.
++
++    """
++    assert branch.is_contiguous() and residual.is_contiguous()
++    assert shared is None or shared.is_contiguous()
++    residual_out = torch.empty_like(residual)
++    next_input = torch.empty_like(branch)
++    torch.ops.vllm.ergo_amd_residual_norm(
++        branch,
++        shared,
++        shared_scale,
++        post_weight,
++        branch_coef,
++        residual_coef,
++        residual,
++        next_weight,
++        eps,
++        residual_out,
++        next_input,
++    )
++    return residual_out, next_input
