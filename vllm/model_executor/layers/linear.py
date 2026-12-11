@@ -220,6 +220,13 @@ class UnquantizedLinearMethod(LinearMethodBase):
             dispatch_cpu_unquantized_gemm(layer, remove_weight=True)
         elif current_platform.is_rocm():
             layer.weight.data = maybe_pad_weight_avoid_cache_aliasing(layer.weight.data)
+            config = get_current_vllm_config_or_none()
+            if config is not None:
+                from vllm.model_executor.warmup.rocm_aiter_tgemm_warmup import (
+                    register_unquantized_gemm_warmup,
+                )
+
+                register_unquantized_gemm_warmup(layer, config)
         elif self._gemm_impl is cuda_unquantized_gemm:
             maybe_use_skinny_gemm(layer)
 
