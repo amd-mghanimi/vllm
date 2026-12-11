@@ -26,6 +26,7 @@ git clone -b ergo-w51/ua-num-seqs-dns https://github.com/amd-mghanimi/aiter.git 
 | `ua_dns_cost.py` | single GPU: kernel time with `num_seqs` specialized vs not, A B A B |
 | `router_dns_cost.py` | single GPU: router GEMM kernel time with `M` specialized vs not |
 | `gather/bench_gather.py`, `gather/analyze_sweep.py` | single GPU per shard: the gather launch sweep (base's launch, vllm#69379's and the launch rule, every head block x token block x warps; bit-exact checks) and its regret tables |
+| `count_graph_copies.py <trace-dir>` | copyBuffer kernels per graph replay in a rank-0 torch-profiler trace (target and drafter graphs), via correlation IDs |
 | `graph_memcpy_node_cost.py` | single GPU: cost of one captured D2D copy node, untraced vs as the profiler reports it |
 
 The numbers in the PR descriptions were measured with these server flags and traffic. Post-ready compiles were counted with a Triton post-compile hook; `cold_start_compiles.sh` counts new entries in the shared Triton cache instead, which gives the same per-rank variant count. These scripts were assembled from the ones that produced the numbers and have not yet been run end to end in this form.
