@@ -393,3 +393,25 @@ def test_gate_linear_bf16_weight_uses_rocm_router_gemm(
     torch.testing.assert_close(
         output, _reference(x.float(), gate.weight.float()), atol=ATOL, rtol=RTOL
     )
+
+
+@pytest.mark.parametrize("weight_dtype", [torch.float32, torch.bfloat16])
+@torch.inference_mode()
+def test_rocm_fp32_router_gemm_compiles_once_per_launch_config(
+    weight_dtype: torch.dtype,
+) -> None:
+    """The token count only bounds the row mask, so it must not add compile
+    variants: Triton would otherwise split it into ==1 / %16 / other and compile
+    the kernel again, while serving, at the first step of each unseen class."""
+    hidden_size, num_experts = 3072, 256
+    kernel = rocm_router._rocm_fp32_router_gemm_kernel
+    kernel_cache = kernel.device_caches[torch.accelerator.current_device_index()][0]
+    kernel_cache.clear()
+    weight = torch.randn(num_experts, hidden_size, dtype=weight_dtype, device="cuda")
+    bf16_weight = weight_dtype == torch.bfloat16
+    configs = set()
+    for num_tokens in [*range(1, MAX_TOKENS + 1), *range(MAX_TOKENS, 0, -1)]:
+        x = torch.randn(num_tokens, hidden_size, dtype=torch.bfloat16, device="cuda")
+        rocm_fp32_router_gemm(x, weight)
+        configs.add(rocm_router._launch_config(num_experts, num_tokens, bf16_weight))
+        assert len(kernel_cache) == len(configs), f"recompiled at {num_tokens=}"

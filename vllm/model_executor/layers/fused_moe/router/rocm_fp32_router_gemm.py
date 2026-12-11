@@ -19,7 +19,9 @@ _MAX_MACS = 1 << 27
 _MAX_BF16_TOKEN_EXPERTS = 8192
 
 
-@triton.jit
+# The token count only bounds the row mask; specializing it would compile a
+# variant per integer class at eager steps of unseen sizes while serving.
+@triton.jit(do_not_specialize=["M"])
 def _rocm_fp32_router_gemm_kernel(
     hidden_states_ptr,
     router_weight_ptr,
