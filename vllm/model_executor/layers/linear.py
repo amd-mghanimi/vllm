@@ -220,6 +220,17 @@ class UnquantizedLinearMethod(LinearMethodBase):
             dispatch_cpu_unquantized_gemm(layer, remove_weight=True)
         elif current_platform.is_rocm():
             layer.weight.data = maybe_pad_weight_avoid_cache_aliasing(layer.weight.data)
+            config = get_current_vllm_config_or_none()
+            if config is not None and config.kernel_config.enable_jit_warmup:
+                from vllm.model_executor.layers.utils import AITER_TGEMM_WARMUP
+
+                AITER_TGEMM_WARMUP.register_warmup(
+                    weight=layer.weight,
+                    bias=None
+                    if getattr(layer, "skip_bias_add", False)
+                    else getattr(layer, "bias", None),
+                    max_num_tokens=config.scheduler_config.max_num_batched_tokens,
+                )
         elif self._gemm_impl is cuda_unquantized_gemm:
             maybe_use_skinny_gemm(layer)
 
