@@ -129,6 +129,13 @@ def rocm_aiter_relu2_mxfp4_routes(
         activation=ActivationType.Relu2,
         dtype=hidden_states.dtype,
     )
+    from . import sparse_down
+
+    routes = sparse_down.maybe_run(
+        act, w2, w2_scale, sorted_ids, sorted_expert_ids, num_valid_ids, block_m
+    )
+    if routes is not None:
+        return routes
     # The second sort zeroes `routes`, which stage 2 accumulates into.
     sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, routes = moe_sorting(
         topk_ids.view(-1, 1),
