@@ -31,14 +31,15 @@ BLOCK_N = 256
 BLOCK_P = int(os.environ.get("ERGO_SPARSE_DOWN_BLOCK_P", "32"))
 NUM_STAGES = int(os.environ.get("ERGO_SPARSE_DOWN_STAGES", "3"))
 # Column slots per lane of the permuted W2 copy each kernel reads (sparse_gemm2_v1/v2/v3.py); 0 = plain layout.
-KERNEL_NC = {"triton": 0, "flydsl": 0, "flydsl1": 4, "flydsl2": 16, "flydsl3": 16, "flydsl4": 16, "flydsl5": 16}
+KERNEL_NC = {"triton": 0, "flydsl": 0, "flydsl1": 4, "flydsl2": 16, "flydsl3": 16, "flydsl4": 16, "flydsl5": 16,
+             "flydsl6": 16}
 KERNEL = os.environ.get("ERGO_SPARSE_DOWN_KERNEL", "triton")
 FLY_P = int(os.environ.get("ERGO_SPARSE_DOWN_P", "3"))
 FLY_ABL = int(os.environ.get("ERGO_SPARSE_DOWN_ABL", "0"))  # timing ablations only, output is wrong
 # ERGO_SPARSE_DOWN_MODE=alloc: build and keep the second W2 copy but never use it (control arm for the
 # memory-footprint question: same VRAM, same KV cache, no kernel change).
 ALLOC_ONLY = os.environ.get("ERGO_SPARSE_DOWN_MODE", "run") == "alloc"
-FUSED = ("flydsl4", "flydsl5")
+FUSED = ("flydsl4", "flydsl5", "flydsl6")
 _warmed: set = set()
 assert KERNEL in KERNEL_NC, KERNEL
 
@@ -242,26 +243,34 @@ def _warm_fly(w, ws, device, N, K, top_k, block_m):
 
 
 def _launch_fused(a2, w, ws, out, sorted_ids, sorted_expert_ids, num_valid_ids, num_tokens, top_k, block_m):
-    """flydsl4: scan, compaction and GEMM2 in one kernel (sparse_gemm2_v4.py)."""
+    """flydsl4/5/6: scan, compaction and GEMM2 in one kernel (sparse_gemm2_v4/v5/v6.py)."""
     from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
-
-    if KERNEL == "flydsl5":
-        from .sparse_gemm2_v5 import compile_sparse_gemm2_v5 as compile_sparse_gemm2_v4, grid
-    else:
-        from .sparse_gemm2_v4 import compile_sparse_gemm2_v4, grid
 
     K, N = a2.shape[1], out.shape[1]
     nb = sorted_expert_ids.numel()
+    kw = dict(BM=block_m, N_OUT=N, K=K, TOPK=top_k, P=FLY_P, ABL=FLY_ABL)
+    if KERNEL == "flydsl6":
+        from .sparse_gemm2_v6 import compile_sparse_gemm2_v6, grid as grid_v6
+
+        launch = compile_sparse_gemm2_v6(TPW=1, **kw)
+        n_wg = grid_v6(nb, N, 1)
+    else:
+        if KERNEL == "flydsl5":
+            from .sparse_gemm2_v5 import compile_sparse_gemm2_v5 as compile_sparse_gemm2_v4, grid
+        else:
+            from .sparse_gemm2_v4 import compile_sparse_gemm2_v4, grid
+        launch = compile_sparse_gemm2_v4(**kw)
+        n_wg = grid(nb, N)
+
     dev = a2.device
     ones = _ones.get(dev)
     if ones is None or ones.numel() < nb * block_m:
         ones = _ones[dev] = torch.ones(max(nb * block_m, 1 << 14), dtype=torch.float32, device=dev)
-    launch = compile_sparse_gemm2_v4(BM=block_m, N_OUT=N, K=K, TOPK=top_k, P=FLY_P, ABL=FLY_ABL)
     _run_compiled(
         launch,
         a2.data_ptr(), w.data_ptr(), ws.data_ptr(), sorted_expert_ids.data_ptr(),
         num_valid_ids.data_ptr(), sorted_ids.data_ptr(), ones.data_ptr(),
-        int(num_tokens), grid(nb, N), out.data_ptr(), torch.cuda.current_stream(),
+        int(num_tokens), n_wg, out.data_ptr(), torch.cuda.current_stream(),
     )
 
 
