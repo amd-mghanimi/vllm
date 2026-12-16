@@ -65,7 +65,7 @@ from vllm.v1.worker.workspace import (
 
 from ..configs import ErgoConfig
 from .mega_moe import (
-    LARGE_M_MIN_ROWS,
+    MEGA_MOE_MIN_ROWS,
     AiterExpertsConfig,
     ErgoMegaMoE,
     check_mega_moe_layout,
@@ -466,7 +466,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             # gathered shard just under its rows, or an unsharded forward.
             self._aiter_max_tokens = min(
                 max(
-                    (LARGE_M_MIN_ROWS - 1) * parallel_config.tensor_parallel_size,
+                    (MEGA_MOE_MIN_ROWS - 1) * parallel_config.tensor_parallel_size,
                     envs.VLLM_RESIDUAL_SP_MIN_TOKENS - 1,
                 ),
                 vllm_config.scheduler_config.max_num_batched_tokens,
@@ -700,7 +700,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         if (
             shard is not None
             and self._mega is not None
-            and shard.rows >= LARGE_M_MIN_ROWS
+            and shard.rows >= MEGA_MOE_MIN_ROWS
         ):
             return self._forward_mega(x, shard)
         if shard is not None:
