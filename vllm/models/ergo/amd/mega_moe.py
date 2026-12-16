@@ -173,7 +173,7 @@ def check_mega_moe_layout(
         model_dim=hidden_size,
         inter_dim=intermediate_size,
         quant="a8w4",
-        combine_wire="bf16",
+        combine_wire=envs.VLLM_ROCM_ERGO_MEGA_MOE_COMBINE_WIRE,
     ):
         raise NotImplementedError(
             "AITER MegaMoE builds no large-input kernel at "
@@ -381,7 +381,7 @@ class ErgoMegaMoE:
             swiglu_limit=0.0,
             act="relu2",
             w1_gate_up="separated",
-            combine_wire="bf16",
+            combine_wire=envs.VLLM_ROCM_ERGO_MEGA_MOE_COMBINE_WIRE,
             post_gemm2_rmsnorm=True,
             post_gemm2_rms_per_expert=True,
             routed=True,
@@ -391,8 +391,9 @@ class ErgoMegaMoE:
             raise RuntimeError("MegaMoEV2 did not build the large-input route")
         rt.preload_aot_bundles()
         logger.info_once(
-            "Ergo MegaMoE: MegaMoEV2 mtpr=%d, BF16 combine, per-expert norm",
+            "Ergo MegaMoE: MegaMoEV2 mtpr=%d, %s combine, per-expert norm",
             self.max_tok_per_rank,
+            envs.VLLM_ROCM_ERGO_MEGA_MOE_COMBINE_WIRE,
         )
         return rt
 

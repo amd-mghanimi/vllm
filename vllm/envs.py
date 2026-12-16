@@ -153,6 +153,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_MUSE_MOE_ONLINE_QUANT: str = ""
     VLLM_ROCM_MUSE_SP_MIN_TOKENS: int = 1024
     VLLM_ROCM_ERGO_MEGA_MOE_MIN_ROWS: int = 513
+    VLLM_ROCM_ERGO_MEGA_MOE_COMBINE_WIRE: str = "bf16"
     VLLM_ROCM_USE_AITER_LINEAR: bool = True
     VLLM_ROCM_USE_AITER_LINEAR_HIPBMM: bool = False
     VLLM_ROCM_USE_AITER_MOE: bool = True
@@ -1377,6 +1378,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # launches its large-input kernel with the 512-row bucket's config.
     "VLLM_ROCM_ERGO_MEGA_MOE_MIN_ROWS": lambda: max(
         1, int(os.getenv("VLLM_ROCM_ERGO_MEGA_MOE_MIN_ROWS", "513"))
+    ),
+    # Ergo on ROCm with --moe-backend aiter_mega_moe: format of the expert-output
+    # rows MegaMoE sends back to the token's rank. "bf16" (default) is lossless;
+    # "fp8" sends 1x32-block 8-bit rows (half the bytes; AITER's Ergo tune uses
+    # INT8 blocks for it).
+    "VLLM_ROCM_ERGO_MEGA_MOE_COMBINE_WIRE": env_with_choices(
+        "VLLM_ROCM_ERGO_MEGA_MOE_COMBINE_WIRE", "bf16", ["bf16", "fp8"]
     ),
     # Muse Spark on ROCm: dtype of the TP reduction before the post-expert norm.
     "VLLM_ROCM_MUSE_MOE_REDUCE_DTYPE": lambda: os.getenv(
