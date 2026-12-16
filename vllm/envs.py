@@ -1567,6 +1567,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # contiguous, 16-byte-aligned eager BF16 all-reduces of
     # VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB (default 4 MiB) or more use it.
     # Smaller payloads and graph capture use the other backends.
+    # Under Ergo's --moe-backend aiter_mega_moe, any level other than NONE and
+    # FP also makes MegaMoE send 8-bit 1x32-block combine rows (default BF16).
     # Recommended for large models to get allreduce
     "VLLM_ROCM_QUICK_REDUCE_QUANTIZATION": env_with_choices(
         "VLLM_ROCM_QUICK_REDUCE_QUANTIZATION",

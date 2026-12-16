@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """AITER MegaMoE (MXFP8 dispatch, MXFP8 x MXFP4 ReLU² GEMMs, per-expert output
-RMSNorm, BF16 combine summed in fp32) for Ergo's token-sharded prefill under
+RMSNorm, BF16 combine summed in fp32; 8-bit combine rows when
+VLLM_ROCM_QUICK_REDUCE_QUANTIZATION is set) for Ergo's token-sharded prefill under
 TP + EP (`--moe-backend aiter_mega_moe`). Smaller batches stay on the
 AITER MXFP4 experts.
 
@@ -47,6 +48,18 @@ logger = init_logger(__name__)
 LARGE_M_MIN_ROWS = 513
 
 
+def mega_moe_combine_wire() -> str:
+    """Format of the rows MegaMoE sends back to the token's rank, from the
+    QuickReduce level (`VLLM_ROCM_QUICK_REDUCE_QUANTIZATION`).
+
+    `NONE` and `FP` keep BF16 rows. Any quantized level (`INT8`, `INT6`, `INT4`,
+    `INT3`) sends 1x32-block 8-bit rows, the narrowest MegaMoE supports; AITER
+    names that wire "fp8" although its Ergo tune uses INT8 blocks.
+    """
+    level = envs.VLLM_ROCM_QUICK_REDUCE_QUANTIZATION
+    return "bf16" if level in ("NONE", "FP") else "fp8"
+
+
 def mega_moe_min_rows() -> int:
     """Smallest token-sharded forward, in rows per TP rank, that runs on
     MegaMoE (`VLLM_ROCM_ERGO_MEGA_MOE_MIN_ROWS`)."""
@@ -73,8 +86,7 @@ def mega_moe_enabled(vllm_config: VllmConfig) -> bool:
             "--moe-backend aiter_mega_moe runs on Ergo's token-sharded residual "
             "stream: it requires --enable-expert-parallel with TP > 1, DP, PP "
             "and context parallel 1, no sequence-parallel MoE, "
-            "VLLM_RESIDUAL_SP_MIN_TOKENS > 0 and "
-            "VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=NONE."
+            "and VLLM_RESIDUAL_SP_MIN_TOKENS > 0."
         )
     if vllm_config.parallel_config.enable_eplb:
         raise NotImplementedError(
@@ -173,7 +185,7 @@ def check_mega_moe_layout(
         model_dim=hidden_size,
         inter_dim=intermediate_size,
         quant="a8w4",
-        combine_wire="bf16",
+        combine_wire=mega_moe_combine_wire(),
     ):
         raise NotImplementedError(
             "AITER MegaMoE builds no large-input kernel at "
@@ -381,7 +393,7 @@ class ErgoMegaMoE:
             swiglu_limit=0.0,
             act="relu2",
             w1_gate_up="separated",
-            combine_wire="bf16",
+            combine_wire=mega_moe_combine_wire(),
             post_gemm2_rmsnorm=True,
             post_gemm2_rms_per_expert=True,
             routed=True,
@@ -391,8 +403,9 @@ class ErgoMegaMoE:
             raise RuntimeError("MegaMoEV2 did not build the large-input route")
         rt.preload_aot_bundles()
         logger.info_once(
-            "Ergo MegaMoE: MegaMoEV2 mtpr=%d, BF16 combine, per-expert norm",
+            "Ergo MegaMoE: MegaMoEV2 mtpr=%d, %s combine rows, per-expert norm",
             self.max_tok_per_rank,
+            "BF16" if mega_moe_combine_wire() == "bf16" else "8-bit 1x32-block",
         )
         return rt
 
