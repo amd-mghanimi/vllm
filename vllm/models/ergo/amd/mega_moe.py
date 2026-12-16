@@ -40,14 +40,10 @@ from .token_shard import token_sharded_stream_supported
 
 logger = init_logger(__name__)
 
-# MegaMoEV2's per-expert norm runs only on its large-input route, built for
-# capacities above this many rows per rank (aiter's LARGE_M_MIN_TOKENS). The
-# route also takes calls of fewer rows, with its smallest bucket's config.
-LARGE_M_MIN_ROWS = 513
-
 # Smallest token-sharded forward, in rows per rank, that runs on MegaMoE.
 # 1 is every token-sharded forward; the large-input route serves it with the
-# 512-row bucket's config.
+# 512-row bucket's config. The capacity that route is built for is AITER's
+# LARGE_M_MIN_TOKENS, checked by large_m_layout_mtpr.
 MEGA_MOE_MIN_ROWS = 1
 
 
@@ -138,6 +134,7 @@ def check_mega_moe_layout(
     """
     try:
         from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+            LARGE_M_MIN_TOKENS,
             fused_layout_supported,
             large_m_layout_mtpr,
         )
@@ -177,7 +174,7 @@ def check_mega_moe_layout(
             "AITER MegaMoE builds no large-input kernel at "
             f"{mtpr} rows per rank (--max-num-batched-tokens "
             f"{vllm_config.scheduler_config.max_num_batched_tokens} over EP"
-            f"{ep_size}); it needs {LARGE_M_MIN_ROWS * ep_size} or more tokens."
+            f"{ep_size}); it needs {LARGE_M_MIN_TOKENS * ep_size} or more tokens."
         )
 
 
