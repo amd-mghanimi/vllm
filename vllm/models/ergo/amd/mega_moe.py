@@ -29,6 +29,7 @@ from typing import Any
 
 import torch
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.config.quantization import user_activation_override
 from vllm.distributed import get_ep_group
@@ -40,9 +41,16 @@ from .token_shard import token_sharded_stream_supported
 
 logger = init_logger(__name__)
 
-# MegaMoEV2's per-expert norm runs only on its large-input route, which takes
-# at least this many rows per rank (aiter's LARGE_M_MIN_TOKENS).
+# MegaMoEV2's per-expert norm runs only on its large-input route, built for
+# capacities above this many rows per rank (aiter's LARGE_M_MIN_TOKENS). The
+# route also takes calls of fewer rows, with its smallest bucket's config.
 LARGE_M_MIN_ROWS = 513
+
+
+def mega_moe_min_rows() -> int:
+    """Smallest token-sharded forward, in rows per TP rank, that runs on
+    MegaMoE (`VLLM_ROCM_ERGO_MEGA_MOE_MIN_ROWS`)."""
+    return envs.VLLM_ROCM_ERGO_MEGA_MOE_MIN_ROWS
 
 
 def mega_moe_enabled(vllm_config: VllmConfig) -> bool:

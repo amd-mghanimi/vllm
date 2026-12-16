@@ -152,6 +152,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_MUSE_MOE_REDUCE_DTYPE: str = "fp32"
     VLLM_ROCM_MUSE_MOE_ONLINE_QUANT: str = ""
     VLLM_ROCM_MUSE_SP_MIN_TOKENS: int = 1024
+    VLLM_ROCM_ERGO_MEGA_MOE_MIN_ROWS: int = 513
     VLLM_ROCM_USE_AITER_LINEAR: bool = True
     VLLM_ROCM_USE_AITER_LINEAR_HIPBMM: bool = False
     VLLM_ROCM_USE_AITER_MOE: bool = True
@@ -1369,6 +1370,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # CudaCommunicator on ROCm. Also enables AITER AG/RS for DP communication.
     "VLLM_ROCM_USE_AITER_CUSTOM_AR": lambda: (
         os.getenv("VLLM_ROCM_USE_AITER_CUSTOM_AR", "True").lower() in ("true", "1")
+    ),
+    # Ergo on ROCm with --moe-backend aiter_mega_moe: token-sharded forwards of
+    # at least this many rows per TP rank run their routed experts on AITER
+    # MegaMoE, smaller ones the gathered AITER experts. Below 513 rows MegaMoE
+    # launches its large-input kernel with the 512-row bucket's config.
+    "VLLM_ROCM_ERGO_MEGA_MOE_MIN_ROWS": lambda: max(
+        1, int(os.getenv("VLLM_ROCM_ERGO_MEGA_MOE_MIN_ROWS", "513"))
     ),
     # Muse Spark on ROCm: dtype of the TP reduction before the post-expert norm.
     "VLLM_ROCM_MUSE_MOE_REDUCE_DTYPE": lambda: os.getenv(

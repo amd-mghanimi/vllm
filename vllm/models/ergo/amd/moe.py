@@ -65,11 +65,11 @@ from vllm.v1.worker.workspace import (
 
 from ..configs import ErgoConfig
 from .mega_moe import (
-    LARGE_M_MIN_ROWS,
     AiterExpertsConfig,
     ErgoMegaMoE,
     check_mega_moe_layout,
     mega_moe_enabled,
+    mega_moe_min_rows,
     moe_activation_set,
 )
 from .norm import ErgoNormScale
@@ -461,12 +461,13 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         # TP shards serve the other batches.
         self._mega_vllm_config = vllm_config if use_mega else None
         self._mega: ErgoMegaMoE | None = None
+        self._mega_min_rows = mega_moe_min_rows()
         if self._mega_vllm_config is not None:
             # The largest batch the AITER experts take beside MegaMoE: a
             # gathered shard just under its rows, or an unsharded forward.
             self._aiter_max_tokens = min(
                 max(
-                    (LARGE_M_MIN_ROWS - 1) * parallel_config.tensor_parallel_size,
+                    (self._mega_min_rows - 1) * parallel_config.tensor_parallel_size,
                     envs.VLLM_RESIDUAL_SP_MIN_TOKENS - 1,
                 ),
                 vllm_config.scheduler_config.max_num_batched_tokens,
@@ -700,7 +701,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         if (
             shard is not None
             and self._mega is not None
-            and shard.rows >= LARGE_M_MIN_ROWS
+            and shard.rows >= self._mega_min_rows
         ):
             return self._forward_mega(x, shard)
         if shard is not None:
