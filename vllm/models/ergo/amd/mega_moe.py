@@ -45,6 +45,11 @@ logger = init_logger(__name__)
 # route also takes calls of fewer rows, with its smallest bucket's config.
 LARGE_M_MIN_ROWS = 513
 
+# Smallest token-sharded forward, in rows per rank, that runs on MegaMoE.
+# 1 is every token-sharded forward; the large-input route serves it with the
+# 512-row bucket's config.
+MEGA_MOE_MIN_ROWS = 1
+
 
 def mega_moe_enabled(vllm_config: VllmConfig) -> bool:
     """Whether Ergo's MoE layers run large token-sharded batches on MegaMoE.

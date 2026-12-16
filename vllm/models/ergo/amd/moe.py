@@ -65,6 +65,7 @@ from vllm.v1.worker.workspace import (
 
 from ..configs import ErgoConfig
 from .mega_moe import (
+    MEGA_MOE_MIN_ROWS,
     AiterExpertsConfig,
     ErgoMegaMoE,
     check_mega_moe_layout,
@@ -461,10 +462,13 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         self._mega_vllm_config = vllm_config if use_mega else None
         self._mega: ErgoMegaMoE | None = None
         if self._mega_vllm_config is not None:
-            # Every token-sharded forward runs on MegaMoE, so the AITER experts
-            # only take the unsharded forwards, just under the shard threshold.
+            # The largest batch the AITER experts take beside MegaMoE: a
+            # gathered shard just under its rows, or an unsharded forward.
             self._aiter_max_tokens = min(
-                envs.VLLM_RESIDUAL_SP_MIN_TOKENS - 1,
+                max(
+                    (MEGA_MOE_MIN_ROWS - 1) * parallel_config.tensor_parallel_size,
+                    envs.VLLM_RESIDUAL_SP_MIN_TOKENS - 1,
+                ),
                 vllm_config.scheduler_config.max_num_batched_tokens,
             )
             self.shared_up_full = ReplicatedLinear(
@@ -693,7 +697,11 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         """The routed output and the shared expert's output before its norm,
         which the block boundary applies. With `shard`, `x` and both outputs
         hold the current rank's tokens."""
-        if shard is not None and self._mega is not None:
+        if (
+            shard is not None
+            and self._mega is not None
+            and shard.rows >= MEGA_MOE_MIN_ROWS
+        ):
             return self._forward_mega(x, shard)
         if shard is not None:
             router_logits, _ = self.gate(x)
