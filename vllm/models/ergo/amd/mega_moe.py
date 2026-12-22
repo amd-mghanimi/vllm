@@ -167,8 +167,6 @@ def check_mega_moe_layout(
         experts_per_rank=num_experts // ep_size,
         model_dim=hidden_size,
         inter_dim=intermediate_size,
-        quant="a8w4",
-        combine_wire="bf16",
     ):
         raise NotImplementedError(
             "AITER MegaMoE builds no large-input kernel at "
@@ -379,7 +377,6 @@ class ErgoMegaMoE:
             combine_wire="bf16",
             post_gemm2_rmsnorm=True,
             post_gemm2_rms_per_expert=True,
-            routed=True,
             small_m_mtprs=(),
         )
         if rt._large_m is None:
