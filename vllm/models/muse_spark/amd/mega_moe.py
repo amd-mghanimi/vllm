@@ -14,6 +14,7 @@ Memory: MegaMoEV2 reads the AITER experts' weights in place (gate/up with
 (`MORI_SHMEM_HEAP_SIZE`) is reserved whole when the first MegaMoE batch runs.
 """
 
+import inspect
 import os
 from dataclasses import dataclass
 from typing import Any
@@ -29,10 +30,6 @@ from vllm.utils.math_utils import next_power_of_2
 logger = init_logger(__name__)
 
 MEGA_MOE_BACKEND = "aiter_mega_moe"
-# MegaMoEV2's `stage2_p2p_quant`: "auto", "none" or "fp8_blockwise_1x32" (see
-# P2P_QUANT_* in aiter's mega_moe_config.py). The large-input route ignores it:
-# its tune sends INT8 rows (`route_i8`).
-_P2P_QUANT = "auto"
 
 
 def mega_moe_requested(vllm_config: VllmConfig) -> bool:
@@ -203,6 +200,9 @@ class MuseSparkMegaMoE:
             from aiter.ops.flydsl.kernels.mega_moe import MegaMoEV2
 
             w13, s13, w2, s2 = self.weights
+            # AITER up to v0.1.33 builds the fused routes only when asked to;
+            # later releases always do and dropped the argument (ROCm/aiter#9558).
+            routed = "routed" in inspect.signature(MegaMoEV2).parameters
             rt = MegaMoEV2(
                 rank=self.ep_rank,
                 world_size=self.ep_size,
@@ -216,12 +216,11 @@ class MuseSparkMegaMoE:
                 w2=w2,
                 w2_scale=s2,
                 max_tok_per_rank=self.max_tok_per_rank,
-                stage2_p2p_quant=_P2P_QUANT,
                 swiglu_limit=0.0,
-                routed=True,
                 post_gemm2_rmsnorm=True,
                 post_gemm2_rms_zero_centered=self.norm_zero_centered,
                 w1_gate_up="separated",
+                **({"routed": True} if routed else {}),
             )
             # Kernels load at their first launch otherwise, and a batch size
             # not seen yet would stall every rank in the middle of serving.
