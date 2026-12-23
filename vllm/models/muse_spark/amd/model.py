@@ -490,6 +490,7 @@ class MuseSparkMoE(nn.Module, WeightReloadValidator):
         self._mega_moe = mega_moe.MuseSparkMegaMoE(
             self._mega_vllm_config,
             num_experts=self.num_experts,
+            replicas=self.expert_replicas,
             top_k=self.top_k,
             hidden_size=self.moe_hidden_size,
             intermediate_size=self.intermediate_size,
@@ -503,8 +504,8 @@ class MuseSparkMoE(nn.Module, WeightReloadValidator):
     def _forward_mega_moe(
         self,
         hidden_states: torch.Tensor,
-        mega,
-        max_tokens: int,
+        mega: mega_moe.MuseSparkMegaMoE,
+        shard: TokenShard,
         fp8_act: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """This rank's rows through MegaMoE: no gather of pooled rows or
@@ -517,7 +518,10 @@ class MuseSparkMoE(nn.Module, WeightReloadValidator):
         topk_weights, topk_ids = self.moe_router._compute_routing(
             hidden_states, router_logits, torch.int32
         )
-        experts_out = mega(hidden_states, topk_weights, topk_ids, max_tokens)
+        if mega.replicas is not None:
+            split = shard.num_tokens >= PREFILL_SPLIT_MIN_TOKENS
+            topk_ids = mega.physical_ids(topk_ids, split)
+        experts_out = mega(hidden_states, topk_weights, topk_ids, shard.rows)
         if self.unpooler is None:
             return experts_out.clone()
         experts_out, _ = self.unpooler(experts_out)
@@ -716,7 +720,7 @@ class MuseSparkMoE(nn.Module, WeightReloadValidator):
             if kernels is not None:
                 return self.decode_moe(self, hidden_states, kernels, shard, fp8_act)
         if shard is not None and (mega := self._mega_moe_for(shard)) is not None:
-            return self._forward_mega_moe(hidden_states, mega, shard.rows, fp8_act)
+            return self._forward_mega_moe(hidden_states, mega, shard, fp8_act)
         if self.is_sequence_parallel:
             hidden_states = sequence_parallel_chunk(hidden_states)
             fp8_act = None  # the rows were re-chunked; the pooler quantizes its own

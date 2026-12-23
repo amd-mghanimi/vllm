@@ -858,6 +858,49 @@ def test_prefill_replica_split_computes_every_route_once(
         assert after.max() < before.max()
 
 
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="requires a ROCm GPU")
+@pytest.mark.parametrize("ranks,replicas", REPLICA_LAYOUTS)
+@pytest.mark.parametrize("num_tokens", _prefill_split_tokens())
+@torch.inference_mode()
+def test_mega_moe_replica_split_is_the_prefill_split(
+    ranks: int, replicas: int, num_tokens: int
+) -> None:
+    """Each rank's own rows of the split MegaMoE runs: `split_routes` over the
+    tokens taken round-robin over the ranks, in MegaMoEV2's numbering (rank r's
+    experts, then its copies). Empty routes (-1, padding rows) stay empty."""
+    from vllm.models.muse_spark.amd import expert_replicas as er
+    from vllm.models.muse_spark.amd.ops.prefill_replicas import (
+        split_own_routes,
+        split_routes,
+        split_table,
+    )
+
+    torch.manual_seed(num_tokens + ranks)
+    device = torch.device("cuda")
+    local, rows = NUM_EXPERTS // ranks, num_tokens // ranks
+    load = _expert_load(ranks)
+    plan = er.plan_layer(load, ranks, replicas)
+    state = split_table(plan, NUM_EXPERTS, ranks, replicas, device)
+    ids = _skewed_routes(num_tokens, load, True, device)
+    ids[rows - 3 : rows] = -1
+    by_rank = ids.view(ranks, rows, -1)
+    ref = split_routes(state, by_rank.transpose(0, 1).reshape(num_tokens, -1))
+    ref = ref.view(rows, ranks, -1).transpose(0, 1).long()
+    owners = torch.arange(NUM_EXPERTS, device=device)
+    copies = torch.arange(ranks * replicas, device=device)
+    numbering = torch.cat(
+        [
+            owners + owners // local * replicas,
+            copies + (copies // replicas + 1) * local,
+            torch.tensor([-1], device=device),
+        ]
+    )
+    assert bool((ref >= NUM_EXPERTS).any()), "no route went to a copy"
+    for rank in range(ranks):
+        own = split_own_routes(state, ids, rank)
+        assert torch.equal(own.long(), numbering[ref[rank]])
+
+
 @pytest.mark.skipif(not ROCM_GFX950_AITER, reason="requires gfx950 and AITER")
 @pytest.mark.parametrize("ranks,replicas", REPLICA_LAYOUTS)
 @pytest.mark.parametrize("stages", ["native", "declined"])

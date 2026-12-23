@@ -18,6 +18,10 @@ and its copy (`split_routes`, two launches, no host sync):
 
 Every route is computed exactly once, by its owner or by the planned copy, with
 the expert's own bytes.
+
+AITER MegaMoE (`split_own_routes`) takes the same split with two differences: a
+rank needs only its own tokens' routes, and MegaMoEV2 numbers the experts by rank,
+each rank's copies after its own (`r * (E / world + R)` onwards).
 """
 
 from typing import NamedTuple
@@ -76,22 +80,37 @@ def split_table(
 
 
 @triton.jit
+def _route_offset(j, rows, TOPK: tl.constexpr, WORLD: tl.constexpr, OWN: tl.constexpr):
+    """Where the j-th route of the split's order lies in the gathered ids: with
+    OWN the tokens are taken round-robin over the ranks (`rows` each), so that
+    every rank sends its share of an expert's routes to the copy."""
+    if OWN:
+        t = j // TOPK
+        return ((t % WORLD) * rows + t // WORLD) * TOPK + j % TOPK
+    return j
+
+
+@triton.jit
 def _route_hist_kernel(
     ids_ptr,
     table_ptr,
     rank_part_ptr,
     entry_part_ptr,
     num_routes,
+    rows,
     E: tl.constexpr,
     PER: tl.constexpr,
     WORLD: tl.constexpr,
     NE: tl.constexpr,
     BLOCK: tl.constexpr,
+    TOPK: tl.constexpr,
+    OWN: tl.constexpr,
 ):
     # One row of partial counts per program: no atomics, no zeroing.
     pid = tl.program_id(0)
     j = pid * BLOCK + tl.arange(0, BLOCK)
-    ids = tl.load(ids_ptr + j, mask=j < num_routes, other=-1)
+    offs = _route_offset(j, rows, TOPK, WORLD, OWN)
+    ids = tl.load(ids_ptr + offs, mask=j < num_routes, other=-1)
     valid = (ids >= 0) & (ids < E)
     rank_bins = tl.arange(0, WORLD)
     # Invalid lanes are counted in bin 0 and subtracted.
@@ -116,6 +135,8 @@ def _split_routes_kernel(
     num_parts,
     num_routes,
     num_entries,
+    rows,
+    rank,
     E: tl.constexpr,
     PER: tl.constexpr,
     WORLD: tl.constexpr,
@@ -125,6 +146,8 @@ def _split_routes_kernel(
     CHUNK: tl.constexpr,
     BLOCK: tl.constexpr,
     SUB: tl.constexpr,
+    TOPK: tl.constexpr,
+    OWN: tl.constexpr,
 ):
     pid = tl.program_id(0)
     ranks = tl.arange(0, WORLD)
@@ -172,13 +195,14 @@ def _split_routes_kernel(
         d = tl.where(k < num_entries, d, 0)
         moved = tl.where(sel, moved + d, moved)
         rank_load += tl.where(ranks == c, d, 0) - tl.where(ranks == o, d, 0)
-    target = E + cp * R + slot
+    target = cp * (PER + R) + PER + slot if OWN else E + cp * R + slot
     # This program's routes, SUB at a time: an entry's first `moved` routes (in
     # route order) go to its copy.
     for sb in range(0, BLOCK, SUB):
         j = pid * BLOCK + sb + tl.arange(0, SUB)
         jm = j < num_routes
-        ids = tl.load(ids_ptr + j, mask=jm, other=-1)
+        offs = _route_offset(j, rows, TOPK, WORLD, OWN)
+        ids = tl.load(ids_ptr + offs, mask=jm, other=-1)
         valid = (ids >= 0) & (ids < E)
         ent = tl.load(table_ptr + 3 * NE + ids, mask=valid, other=-1)
         hit = ent[:, None] == i[None, :]
@@ -187,38 +211,45 @@ def _split_routes_kernel(
         order = tl.sum(tl.where(hit, order, 0), 1)
         limit = tl.sum(tl.where(hit, moved[None, :], 0), 1)
         phys = tl.sum(tl.where(hit, target[None, :], 0), 1)
-        out = tl.where((ent >= 0) & (order < limit), phys, ids)
-        tl.store(out_ptr + j, out, mask=jm)
+        moves = (ent >= 0) & (order < limit)
+        if OWN:
+            home = tl.where(valid, ids + ids // PER * R, -1)
+            t = j // TOPK
+            tl.store(
+                out_ptr + t // WORLD * TOPK + j % TOPK,
+                tl.where(moves, phys, home),
+                mask=jm & (t % WORLD == rank),
+            )
+        else:
+            tl.store(out_ptr + j, tl.where(moves, phys, ids), mask=jm)
         before += tl.sum(hits, axis=0)
 
 
-def split_routes(state: SplitTable, topk_ids: torch.Tensor) -> torch.Tensor:
-    """`topk_ids` `[T, top_k]` (int32 logical ids) with the routes sent to
-    copies renumbered into physical ids; the same on every rank."""
-    assert topk_ids.dtype == torch.int32
+def _split(
+    state: SplitTable, topk_ids: torch.Tensor, out: torch.Tensor, rank: int | None
+) -> None:
     flat = topk_ids.contiguous().view(-1)
     num_routes = flat.numel()
+    if num_routes == 0:
+        return
     nparts = triton.cdiv(num_routes, _BLOCK)
     nep, world = state.entries_padded, state.world
-    per = state.num_experts // world
     device = flat.device
     rank_part = torch.empty((nparts, world), dtype=torch.int32, device=device)
     entry_part = torch.empty((nparts, nep), dtype=torch.int32, device=device)
-    out = torch.empty_like(flat)
-    if num_routes == 0:
-        return out.view(topk_ids.shape)
-    _route_hist_kernel[(nparts,)](
-        flat,
-        state.table,
-        rank_part,
-        entry_part,
-        num_routes,
+    rows, top_k = topk_ids.shape
+    shape = dict(
         E=state.num_experts,
-        PER=per,
+        PER=state.num_experts // world,
         WORLD=world,
         NE=nep,
         BLOCK=_BLOCK,
+        TOPK=top_k,
+        OWN=rank is not None,
         num_warps=4,
+    )
+    _route_hist_kernel[(nparts,)](
+        flat, state.table, rank_part, entry_part, num_routes, rows // world, **shape
     )
     _split_routes_kernel[(nparts,)](
         flat,
@@ -229,15 +260,31 @@ def split_routes(state: SplitTable, topk_ids: torch.Tensor) -> torch.Tensor:
         nparts,
         num_routes,
         state.num_entries,
-        E=state.num_experts,
-        PER=per,
-        WORLD=world,
+        rows // world,
+        0 if rank is None else rank,
         R=state.replicas,
-        NE=nep,
         PASSES=SPLIT_PASSES,
         CHUNK=_PART_CHUNK,
-        BLOCK=_BLOCK,
         SUB=min(_BLOCK, max(16, _SUB_ELEMS // nep)),
-        num_warps=4,
+        **shape,
     )
-    return out.view(topk_ids.shape)
+
+
+def split_routes(state: SplitTable, topk_ids: torch.Tensor) -> torch.Tensor:
+    """`topk_ids` `[T, top_k]` (int32 logical ids) with the routes sent to
+    copies renumbered into physical ids; the same on every rank."""
+    assert topk_ids.dtype == torch.int32
+    out = torch.empty_like(topk_ids, memory_format=torch.contiguous_format)
+    _split(state, topk_ids, out, None)
+    return out
+
+
+def split_own_routes(
+    state: SplitTable, topk_ids: torch.Tensor, rank: int
+) -> torch.Tensor:
+    """Rank `rank`'s rows of the split of every rank's gathered `topk_ids`
+    `[world * rows, top_k]` (int32 logical ids, -1: no route), as MegaMoEV2 ids."""
+    assert topk_ids.dtype == torch.int32 and topk_ids.shape[0] % state.world == 0
+    out = topk_ids.new_empty((topk_ids.shape[0] // state.world, topk_ids.shape[1]))
+    _split(state, topk_ids, out, rank)
+    return out

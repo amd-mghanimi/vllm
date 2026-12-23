@@ -424,6 +424,8 @@ For multi-node deployment, add these EPLB flags to each node's command. We recom
 - `"hot"` (default): `num_replicas` copies per rank of other ranks' hot experts, chosen from an expert load profile (EPLB's `num_redundant_experts` is a global count; `num_replicas` is per rank). Each copy is one expert of every MoE layer. On large token-sharded prefill steps the routes of each replicated expert are also split between owner and copy. Every rank reads the profile, so multi-node deployments need it at the same path on each node.
 - `"ring1"`: every rank copies all experts of the next rank (rank r holds rank r + 1's, the last rank rank 0's), without a profile. Each decode step hands ranks' highest-indexed used experts to the rank below when that brings every rank within two experts' cost of the mean; otherwise the step stays on the owners. The copies are as large as the rank's own experts, so it gives up the most KV cache, and it does not split prefill routes.
 
+With `--moe-backend aiter_mega_moe`, the `"hot"` copies also serve the prefill steps MegaMoE takes: MegaMoE runs over the owners' experts and the copies, and large steps split their routes the same way. `"ring1"` is refused with MegaMoE.
+
 Both placements can be combined with `--monokernel`: monokernel steps keep the owners, and the steps it does not take use the copies.
 
 Build a profile from the server's own routing, then serve with it:
