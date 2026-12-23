@@ -294,6 +294,30 @@ def _exchange(
     return recv, recv_slots
 
 
+def _with_copies(
+    t: torch.Tensor,
+    local: int,
+    plan: list[tuple[int, int, int]],
+    rank: int,
+    world: int,
+    replicas: int,
+    group: "GroupCoordinator",
+) -> torch.Tensor:
+    """The `[local * rows, ...]` expert tensor `t` in a new `[local + R]`-expert
+    storage: the own experts' rows, then this rank's copies in slot order."""
+    recv, recv_slots = _exchange(t, local, plan, rank, world, group)
+    flat = t.view(torch.uint8).reshape(local, -1)
+    big = torch.zeros(
+        (local + replicas, flat.shape[1]), dtype=torch.uint8, device=t.device
+    )
+    big[:local].copy_(flat)
+    if recv_slots:
+        big[local + torch.tensor(recv_slots, device=t.device)] = recv
+    shape = list(t.shape)
+    shape[0] = shape[0] // local * (local + replicas)
+    return big.view(t.dtype).view(shape)
+
+
 def _replicate(
     aliases: list[list[torch.Tensor]],
     local: int,
@@ -311,23 +335,12 @@ def _replicate(
     out = []
     for objs in aliases:
         t = objs[0].data
-        recv, recv_slots = _exchange(t, local, plan, rank, world, group)
-        flat = t.view(torch.uint8).reshape(local, -1)
-        big = torch.zeros(
-            (local + replicas, flat.shape[1]), dtype=torch.uint8, device=t.device
-        )
-        big[:local].copy_(flat)
-        if recv_slots:
-            big[local + torch.tensor(recv_slots, device=t.device)] = recv
-        shape = list(t.shape)
-        rows = shape[0] // local
-        shape[0] = rows * (local + replicas)
-        full = big.view(t.dtype).view(shape)
-        own = full[: rows * local]
+        full = _with_copies(t, local, plan, rank, world, replicas, group)
+        own = full[: t.shape[0]]
         for obj in objs:
             obj.data = own if obj.dtype == own.dtype else own.view(obj.dtype)
         full.is_shuffled = getattr(objs[0], "is_shuffled", False)
-        del t, flat, recv
+        del t
         out.append(full)
     w13, w2, w13_scale, w2_scale = out
     return w13, w2, w13_scale, w2_scale
@@ -396,6 +409,19 @@ def attach_expert_replicas(model: "MuseSparkForCausalLM") -> None:
         moe_kernel = routed.quant_method.moe_kernel
         assert moe_kernel is not None
         quant_config = moe_kernel.fused_experts.quant_config
+        # MegaMoE reads the experts through its own tuple, whose views would keep
+        # the previous storages alive.
+        mega = getattr(routed, "mega_moe_weights", None)
+        if mega is not None:
+            if plan_config.ring1:
+                raise NotImplementedError(
+                    '--moe-backend aiter_mega_moe takes expert replicas with the "hot" '
+                    'placement only, not "ring1".'
+                )
+            gate_up_scale = mega[1]
+            routed.mega_moe_weights = mega = None
+        else:
+            gate_up_scale = None
         storages = _replicate(
             [
                 _aliases([routed.w13_weight]),
@@ -414,7 +440,21 @@ def attach_expert_replicas(model: "MuseSparkForCausalLM") -> None:
             replicas,
             ep,
         )
-        nbytes += sum(t.nbytes // (local + replicas) * replicas for t in storages)
+        held = list(storages)
+        if gate_up_scale is not None:
+            full_scale = _with_copies(
+                gate_up_scale, local, plan, rank, world, replicas, ep
+            )
+            del gate_up_scale
+            w13, w2, _, w2_scale = storages
+            routed.mega_moe_weights = (
+                w13,
+                full_scale,
+                w2,
+                w2_scale.view(-1, w2_scale.shape[-1]),
+            )
+            held.append(full_scale)
+        nbytes += sum(t.nbytes // (local + replicas) * replicas for t in held)
         moe.expert_replicas = layer_replicas(
             plan, rank, world, num_experts, replicas, storages, plan_config.ring1
         )

@@ -12,20 +12,31 @@ Memory: MegaMoEV2 reads the AITER experts' weights in place (gate/up with
 `w1_gate_up="separated"`) and keeps only a copy of their gate/up scales
 (about 1.9 GiB per GPU for Muse Spark Open at EP8). The MORI symmetric heap
 (`MORI_SHMEM_HEAP_SIZE`) is reserved whole when the first MegaMoE batch runs.
+
+Expert replicas (`--expert-replica-config`, "hot" placement): MegaMoEV2 is built
+over every rank's `[local + R]` experts, the copies being more local experts of
+their rank. Large batches gather their top-k ids (not the rows) and split each
+replicated expert's routes between its owner and its copy; smaller ones run on
+the owners.
 """
 
 import inspect
 import os
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 from vllm.config import VllmConfig
-from vllm.distributed import get_ep_group
+from vllm.distributed import get_ep_group, tensor_model_parallel_all_gather
 from vllm.logger import init_logger
 from vllm.models.muse_spark.common.moe import MuseSparkMoEConfig
 from vllm.utils.math_utils import next_power_of_2
+
+from .ops.prefill_replicas import split_own_routes
+
+if TYPE_CHECKING:
+    from .expert_replicas import LayerExpertReplicas
 
 logger = init_logger(__name__)
 
@@ -155,6 +166,7 @@ class MuseSparkMegaMoE:
         vllm_config: VllmConfig,
         *,
         num_experts: int,
+        replicas: "LayerExpertReplicas | None",
         top_k: int,
         hidden_size: int,
         intermediate_size: int,
@@ -165,6 +177,18 @@ class MuseSparkMegaMoE:
     ) -> None:
         ep = get_ep_group()
         self.ep_rank, self.ep_size = ep.rank_in_group, ep.world_size
+        self.replicas = replicas
+        if replicas is not None:
+            assert replicas.split is not None
+            self._copies = replicas.split.replicas
+            local_experts = num_experts // self.ep_size
+            if local_experts & (local_experts - 1):
+                raise NotImplementedError(
+                    "MegaMoE expert replicas need a power of two experts per rank, "
+                    f"got {local_experts}"
+                )
+            self._owner_shift = local_experts.bit_length() - 1
+            num_experts += self.ep_size * self._copies
         self.num_experts, self.top_k = num_experts, top_k
         self.hidden_size, self.intermediate_size = hidden_size, intermediate_size
         self.weights = weights
@@ -190,6 +214,7 @@ class MuseSparkMegaMoE:
     def _runtime(self) -> Any:
         key = (
             self.max_tok_per_rank,
+            self.num_experts,
             self.hidden_size,
             self.intermediate_size,
             self.norm_zero_centered,
@@ -230,6 +255,21 @@ class MuseSparkMegaMoE:
             )
             self._runtimes[key] = rt
         return rt
+
+    def physical_ids(self, topk_ids: torch.Tensor, split: bool) -> torch.Tensor:
+        """This rank's top-k ids (int32, logical) as MegaMoEV2's over the experts
+        and copies. `split`: share each replicated expert's routes with its copy,
+        from every rank's ids (the same choice on every rank)."""
+        if split:
+            assert self.replicas is not None and self.replicas.split is not None
+            logger.info_once("Muse Spark MegaMoE: routes split over expert replicas.")
+            # Gathered as bf16 words, which the custom all-gather carries.
+            words = topk_ids.contiguous().view(torch.bfloat16)
+            ids = tensor_model_parallel_all_gather(words, 0).view(torch.int32)
+            return split_own_routes(self.replicas.split, ids, self.ep_rank)
+        # The owner rank by a shift: an empty route (-1) stays negative, which is
+        # all MegaMoEV2 checks.
+        return topk_ids.add(topk_ids >> self._owner_shift, alpha=self._copies)
 
     def __call__(
         self,
