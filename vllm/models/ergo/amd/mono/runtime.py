@@ -84,6 +84,20 @@ def deadline_s(vllm_config) -> float:
     return min(MAX_DEADLINE_S, vllm_config.watchdog_config.timeout / 2)
 
 
+def _device_blocks() -> int:
+    """Persistent grid size for the current GPU: largest supported block count
+    that fits co-resident (one CTA per CU), defaulting to `BLOCKS` on CPU."""
+    from vllm.platforms import current_platform
+
+    from .base import BLOCKS, SUPPORTED_BLOCKS
+
+    if not torch.cuda.is_available():
+        return BLOCKS
+    cus = current_platform.num_compute_units(torch.accelerator.current_device_index())
+    fit = [b for b in SUPPORTED_BLOCKS if b <= cus]
+    return max(fit) if fit else min(SUPPORTED_BLOCKS)
+
+
 def _device_refusals() -> list[str]:
     """The GPU and FlyDSL: the kernels are CDNA4 (gfx950) code, and the launch
     keeps one CTA resident on every compute unit, so a partitioned GPU (fewer
@@ -95,7 +109,7 @@ def _device_refusals() -> list[str]:
     if get_cdna_version() != 4:
         reasons.append("needs CDNA4 (gfx950)")
     try:
-        from .base import BLOCKS
+        from .base import SUPPORTED_BLOCKS
     except ImportError as err:
         reasons.append(f"needs FlyDSL and AITER's FlyDSL helpers ({err})")
     else:
@@ -103,9 +117,10 @@ def _device_refusals() -> list[str]:
             cus = current_platform.num_compute_units(
                 torch.accelerator.current_device_index()
             )
-            if cus < BLOCKS:
+            if cus < min(SUPPORTED_BLOCKS):
                 reasons.append(
-                    f"needs {BLOCKS} compute units, the GPU has {cus} (partitioned?)"
+                    f"needs at least {min(SUPPORTED_BLOCKS)} compute units, "
+                    f"the GPU has {cus} (partitioned?)"
                 )
     return reasons
 
@@ -426,11 +441,12 @@ class ErgoMono:
                 + ("; ".join(reasons) or "refused on another rank")
             )
         self.rank = tp.rank_in_group
+        self.blocks = _device_blocks()
         device = model.layers[0].post_attention_norm.weight.device
         self.model = model
         self.dtype = model.dtype
         self.peer = PeerBuffer(
-            peer_buffer_bytes(self.tp_size),
+            peer_buffer_bytes(self.tp_size, self.blocks),
             tp.cpu_group,
             self.rank,
             self.tp_size,
@@ -440,7 +456,7 @@ class ErgoMono:
         torch.accelerator.synchronize()
         torch.distributed.barrier(group=tp.cpu_group)
         self.epoch = torch.zeros(
-            guard.GUARD_WORDS + BLOCKS, dtype=torch.int32, device=device
+            guard.GUARD_WORDS + self.blocks, dtype=torch.int32, device=device
         )
         ticks = guard.deadline_ticks(deadline_s(vllm_config))
         lo = ticks & 0xFFFFFFFF
@@ -466,6 +482,7 @@ class ErgoMono:
             s: LayerBuild(
                 tokens=s,
                 tp=self.tp_size,
+                blocks=self.blocks,
                 kv_block_size=kv_bs,
                 eps=eps,
                 tpx=s in tpx,
@@ -478,14 +495,14 @@ class ErgoMono:
         }
         self.scratch = {
             s: torch.zeros(
-                scratch_bytes(scratch_layout(s, self.tp_size)),
+                scratch_bytes(scratch_layout(s, self.tp_size, self.blocks)),
                 dtype=torch.uint8,
                 device=device,
             )
             for s in self.widths
         }
         for s, scratch in self.scratch.items():
-            arm_scratch(scratch, s, self.tp_size)
+            arm_scratch(scratch, s, self.tp_size, self.blocks)
         n = len(model.layers)
         self.tensors = {
             i: _layer_tensors(

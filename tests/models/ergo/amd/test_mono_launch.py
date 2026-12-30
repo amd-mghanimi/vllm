@@ -389,14 +389,15 @@ def _check_layer(
     from vllm.models.ergo.amd.mono.common import guard
     from vllm.models.ergo.amd.mono.common.peer import PeerBuffer
     from vllm.models.ergo.amd.mono.common.precompile import compile_only
-    from vllm.models.ergo.amd.mono.runtime import _tpx_tensors
+    from vllm.models.ergo.amd.mono.runtime import _device_blocks, _tpx_tensors
 
+    blocks = _device_blocks()
     group = get_tp_group().cpu_group
-    peer = PeerBuffer(K.peer_buffer_bytes(tp), group, rank, tp, device)
+    peer = PeerBuffer(K.peer_buffer_bytes(tp, blocks), group, rank, tp, device)
     K.arm_peer_regions(peer)
     torch.accelerator.synchronize()
     torch.distributed.barrier(group=group)
-    epoch = torch.zeros(guard.GUARD_WORDS + K.BLOCKS, dtype=torch.int32, device=device)
+    epoch = torch.zeros(guard.GUARD_WORDS + blocks, dtype=torch.int32, device=device)
     ticks = guard.deadline_ticks(20.0)
     lo = ticks & 0xFFFFFFFF
     epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
@@ -416,6 +417,7 @@ def _check_layer(
             key = K.LayerBuild(
                 tokens=s,
                 tp=tp,
+                blocks=blocks,
                 kv_block_size=KV_BLOCK,
                 tpx=tpx,
                 shared_up_mxfp8=mxfp8[0],
@@ -426,11 +428,11 @@ def _check_layer(
             # every rank compiles before the first launch's waits start
             compile_only(K.build_layer(key))
             scratch = torch.zeros(
-                K.scratch_bytes(K.scratch_layout(s, tp)),
+                K.scratch_bytes(K.scratch_layout(s, tp, blocks)),
                 dtype=torch.uint8,
                 device=device,
             )
-            K.arm_scratch(scratch, s, tp)
+            K.arm_scratch(scratch, s, tp, blocks)
             for step in range(STEPS):
                 failures += _check_step(
                     me, key, tensors, scratch, peer, epoch, step, kv_past_4gib

@@ -155,10 +155,28 @@ def stage_gemv(c, task, ops):
             gpu.barrier()
 
 
-def head_groups(s: int, tp: int = L.TP) -> int:
+def gemv_ctas(blocks: int = BLOCKS) -> int:
+    """CTAs executing the front wqkv GEMV tasks (160 at 256 CUs, 64 at 128 CUs)."""
+    return GEMV_CTAS if blocks == BLOCKS else blocks - F0
+
+
+def head_start(blocks: int = BLOCKS) -> int:
+    """First CTA of the head tasks (224 at 256 CUs, 0 at 128 CUs)."""
+    return N0 if blocks == BLOCKS else 0
+
+
+def head_groups(s: int, tp: int = L.TP, blocks: int = BLOCKS) -> int:
     """Token groups the head tasks split a step into: one a token pass (WAVES
     tokens), as many as leave `REARM_CTAS` CTAs past the heads."""
-    return max(1, min(-(-s // WAVES), (BLOCKS - REARM_CTAS - N0) // heads(tp)))
+    avail = (blocks - REARM_CTAS - N0) if blocks == BLOCKS else (L.NRED - REARM_CTAS)
+    return max(1, min(-(-s // WAVES), avail // heads(tp)))
+
+
+def rearm_bounds(tp: int, hg: int, blocks: int = BLOCKS) -> tuple[int, int]:
+    """[start, end) CTA range that re-arms INTER / INTERS (`stage_inter_rearm`)."""
+    if blocks == BLOCKS:
+        return N0 + heads(tp) * hg, blocks
+    return heads(tp) * hg, L.NRED
 
 
 @traced

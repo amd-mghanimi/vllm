@@ -28,6 +28,7 @@ from vllm.models.ergo.amd.mono.ops import (
 )
 
 BLOCKS = 256
+SUPPORTED_BLOCKS = (128, 256)
 THREADS = 512
 WAVES = THREADS // 64
 
