@@ -389,15 +389,31 @@ def _check_layer(
     from vllm.models.ergo.amd.mono.common import guard
     from vllm.models.ergo.amd.mono.common.peer import PeerBuffer
     from vllm.models.ergo.amd.mono.common.precompile import compile_only
-    from vllm.models.ergo.amd.mono.runtime import _device_blocks, _tpx_tensors
+    from vllm.models.ergo.amd.mono.runtime import (
+        _device_blocks,
+        _tpx_tensors,
+        _use_pcie_ar,
+    )
 
     blocks = _device_blocks()
+    pcie_ar = _use_pcie_ar(tp, blocks) and not tpx
     group = get_tp_group().cpu_group
-    peer = PeerBuffer(K.peer_buffer_bytes(tp, blocks), group, rank, tp, device)
-    K.arm_peer_regions(peer)
+    peer = PeerBuffer(
+        K.peer_buffer_bytes(tp, blocks, pcie_ar=pcie_ar),
+        group,
+        rank,
+        tp,
+        device,
+        payload_bytes=K.peer_payload_bytes(pcie_ar=pcie_ar),
+    )
+    K.arm_peer_regions(peer, pcie_ar=pcie_ar)
     torch.accelerator.synchronize()
     torch.distributed.barrier(group=group)
-    epoch = torch.zeros(guard.GUARD_WORDS + blocks, dtype=torch.int32, device=device)
+    epoch = torch.zeros(
+        guard.GUARD_WORDS + blocks + (1 if pcie_ar else 0),
+        dtype=torch.int32,
+        device=device,
+    )
     ticks = guard.deadline_ticks(20.0)
     lo = ticks & 0xFFFFFFFF
     epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
@@ -424,15 +440,16 @@ def _check_layer(
                 shared_down_mxfp8=mxfp8[1],
                 wo_packed=packed,
                 wqkv_packed=packed,
+                pcie_ar=pcie_ar,
             )
             # every rank compiles before the first launch's waits start
             compile_only(K.build_layer(key))
             scratch = torch.zeros(
-                K.scratch_bytes(K.scratch_layout(s, tp, blocks)),
+                K.scratch_bytes(K.scratch_layout(s, tp, blocks, pcie_ar=pcie_ar)),
                 dtype=torch.uint8,
                 device=device,
             )
-            K.arm_scratch(scratch, s, tp, blocks)
+            K.arm_scratch(scratch, s, tp, blocks, pcie_ar=pcie_ar)
             for step in range(STEPS):
                 failures += _check_step(
                     me, key, tensors, scratch, peer, epoch, step, kv_past_4gib
