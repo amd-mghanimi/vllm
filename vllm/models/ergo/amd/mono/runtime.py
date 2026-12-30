@@ -15,6 +15,7 @@ the launches for every width compile then, before graph capture."""
 
 from __future__ import annotations
 
+import os
 import weakref
 
 import torch
@@ -96,6 +97,24 @@ def _device_blocks() -> int:
     cus = current_platform.num_compute_units(torch.accelerator.current_device_index())
     fit = [b for b in SUPPORTED_BLOCKS if b <= cus]
     return max(fit) if fit else min(SUPPORTED_BLOCKS)
+
+
+def _use_pcie_ar(tp_size: int, blocks: int) -> bool:
+    """Whether to use the cached-IPC 2-socket PCIe collective (8x MI350P).
+
+    Respects `VLLM_ERGO_MONO_PCIE_AR=0|1`; otherwise queries HIP P2P link type
+    and falls back to `blocks == 128` (MI350P) when `tp_size == 8`."""
+    if tp_size != 8:
+        return False
+    override = os.environ.get("VLLM_ERGO_MONO_PCIE_AR")
+    if override is not None:
+        return override not in ("0", "false", "False", "")
+    from .common.peer import is_pcie_link
+
+    link = is_pcie_link(0, 1)
+    if link is not None:
+        return link
+    return blocks == 128
 
 
 def _device_refusals() -> list[str]:
@@ -412,6 +431,7 @@ class ErgoMono:
             arm_scratch,
             build_layer,
             peer_buffer_bytes,
+            peer_payload_bytes,
             scratch_bytes,
             scratch_layout,
         )
@@ -445,23 +465,6 @@ class ErgoMono:
         device = model.layers[0].post_attention_norm.weight.device
         self.model = model
         self.dtype = model.dtype
-        self.peer = PeerBuffer(
-            peer_buffer_bytes(self.tp_size, self.blocks),
-            tp.cpu_group,
-            self.rank,
-            self.tp_size,
-            device,
-        )
-        arm_peer_regions(self.peer)
-        torch.accelerator.synchronize()
-        torch.distributed.barrier(group=tp.cpu_group)
-        self.epoch = torch.zeros(
-            guard.GUARD_WORDS + self.blocks, dtype=torch.int32, device=device
-        )
-        ticks = guard.deadline_ticks(deadline_s(vllm_config))
-        lo = ticks & 0xFFFFFFFF
-        self.epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
-        self.epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
         self.widths = launch_widths(vllm_config, decode_query_len)
         if not self.widths:
             logger.warning(
@@ -478,6 +481,27 @@ class ErgoMono:
             if vllm_config.kernel_config.monokernel_tp_experts
             else set()
         )
+        self.pcie_ar = _use_pcie_ar(self.tp_size, self.blocks) and not bool(tpx)
+        self.peer = PeerBuffer(
+            peer_buffer_bytes(self.tp_size, self.blocks, pcie_ar=self.pcie_ar),
+            tp.cpu_group,
+            self.rank,
+            self.tp_size,
+            device,
+            payload_bytes=peer_payload_bytes(pcie_ar=self.pcie_ar),
+        )
+        arm_peer_regions(self.peer, pcie_ar=self.pcie_ar)
+        torch.accelerator.synchronize()
+        torch.distributed.barrier(group=tp.cpu_group)
+        self.epoch = torch.zeros(
+            guard.GUARD_WORDS + self.blocks + (1 if self.pcie_ar else 0),
+            dtype=torch.int32,
+            device=device,
+        )
+        ticks = guard.deadline_ticks(deadline_s(vllm_config))
+        lo = ticks & 0xFFFFFFFF
+        self.epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
+        self.epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
         self.keys = {
             s: LayerBuild(
                 tokens=s,
@@ -490,19 +514,22 @@ class ErgoMono:
                 shared_down_mxfp8=self.mx[1],
                 wo_packed=self.packed[0],
                 wqkv_packed=self.packed[1],
+                pcie_ar=self.pcie_ar,
             )
             for s in self.widths
         }
         self.scratch = {
             s: torch.zeros(
-                scratch_bytes(scratch_layout(s, self.tp_size, self.blocks)),
+                scratch_bytes(
+                    scratch_layout(s, self.tp_size, self.blocks, pcie_ar=self.pcie_ar)
+                ),
                 dtype=torch.uint8,
                 device=device,
             )
             for s in self.widths
         }
         for s, scratch in self.scratch.items():
-            arm_scratch(scratch, s, self.tp_size, self.blocks)
+            arm_scratch(scratch, s, self.tp_size, self.blocks, pcie_ar=self.pcie_ar)
         n = len(model.layers)
         self.tensors = {
             i: _layer_tensors(
@@ -557,9 +584,12 @@ class ErgoMono:
         for i in self.tensors:
             model.layers[i].mono = self
         logger.info_once(
-            "Ergo monokernel: %d MoE layers, widths %s, packed wo / wqkv %s / %s",
+            "Ergo monokernel: %d MoE layers, widths %s, blocks %d, pcie_ar %s, "
+            "packed wo / wqkv %s / %s",
             len(self.tensors),
             ", ".join(map(str, self.widths)),
+            self.blocks,
+            self.pcie_ar,
             *self.packed,
         )
 

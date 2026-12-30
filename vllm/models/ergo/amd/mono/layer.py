@@ -49,6 +49,7 @@ from vllm.models.ergo.amd.mono.common.sync import (
     sreg,
 )
 from vllm.models.ergo.amd.mono.ops import CM_DEV, CM_SYS, ld_i32, ld_ptr64, uniform
+from vllm.models.ergo.amd.mono.stages import allreduce_pcie as AR_PCIE
 from vllm.models.ergo.amd.mono.stages import boundary as B
 from vllm.models.ergo.amd.mono.stages import experts as E
 from vllm.models.ergo.amd.mono.stages import front as F
@@ -84,6 +85,8 @@ class LayerBuild(msgspec.Struct, frozen=True):
     # w_o / w_qkv hold `gemv.pack_weight`'s layout, not row-major
     wo_packed: bool = False
     wqkv_packed: bool = False
+    # 8-GPU 2-socket cached-IPC PCIe collective (MI350P)
+    pcie_ar: bool = False
 
 
 ABI = (
@@ -141,7 +144,9 @@ def step_tag(epoch, slot):
     return (e & ((1 << 22) - 1)) * TAG_SLOTS + slot + 1
 
 
-def scratch_layout(s: int, tp: int = L.TP, blocks: int = BLOCKS) -> dict:
+def scratch_layout(
+    s: int, tp: int = L.TP, blocks: int = BLOCKS, pcie_ar: bool = False
+) -> dict:
     """The mailbox regions (tagged pairs), then the plain buffers, 16 B
     aligned: RES1 (fp32 [S, H]), XBUF (bf16 [S, H]), XQ (e4m3 [S, H]), XQS
     (e8m0 [S, H / 32]), HS (bf16 [S, SI]), INTER (e4m3 [S TOPK, I]) and
@@ -150,19 +155,25 @@ def scratch_layout(s: int, tp: int = L.TP, blocks: int = BLOCKS) -> dict:
     si = L.si(tp)
     up_groups = SH.up_groups(tp)
     qr = F.qkv_rows(tp)
-    lay = pair_layout(
-        {
-            "stat1": NRED * s * B.STAT_SLOTS,
-            "stat2": NRED * s * B.STAT_SLOTS,
-            "rpart": R.R_TASKS * s * L.ROWS,
-            "rlog": s * L.EXPERTS,
-            "spart": up_groups * s * L.ROWS if SH.uses_spart(tp, blocks) else 0,
-            "ssqe": picks * blocks,
-            "rstd": picks,
-            "fpart": s * qr * F.PARTS,
-        }.items()
-    )
-    for name, nbytes in (
+    mb_items = [
+        ("stat1", NRED * s * B.STAT_SLOTS),
+        ("stat2", NRED * s * B.STAT_SLOTS),
+        ("rpart", R.R_TASKS * s * L.ROWS),
+        ("rlog", s * L.EXPERTS),
+        ("spart", up_groups * s * L.ROWS if SH.uses_spart(tp, blocks) else 0),
+        ("ssqe", picks * blocks),
+        ("rstd", picks),
+        ("fpart", s * qr * F.PARTS),
+    ]
+    if pcie_ar:
+        mb_items += [
+            ("ar1_rdy", blocks),
+            ("ar1_done", AR_PCIE.MAX_AR_CTAS),
+            ("ar23_rdy", blocks),
+            ("ar23_done", AR_PCIE.MAX_AR_CTAS),
+        ]
+    lay = pair_layout(mb_items)
+    buf_items = [
         ("res1", s * H * 4),
         ("xbuf", s * H * 2),
         ("xq", s * H),
@@ -170,7 +181,15 @@ def scratch_layout(s: int, tp: int = L.TP, blocks: int = BLOCKS) -> dict:
         ("hs", s * si * 2),
         ("inter", picks * L.INTER),
         ("inters", picks * E.INTERS_WORDS * 4),
-    ):
+    ]
+    if pcie_ar:
+        buf_items += [
+            ("ar1_in", s * H * 2),
+            ("ar1_out", s * H * 2),
+            ("ar23_in", 2 * s * H * 2),
+            ("ar23_out", 2 * s * H * 2),
+        ]
+    for name, nbytes in buf_items:
         lay |= pair_layout([(name, nbytes // 8)], 16, scratch_bytes(lay))
     # the ready flags, `common.copies` copies each
     for name, pairs in (("xqf", NRED), ("hsf", up_groups), ("outf", NRED)):
@@ -182,7 +201,9 @@ def scratch_layout(s: int, tp: int = L.TP, blocks: int = BLOCKS) -> dict:
 MAILBOXES = (
     "stat1", "stat2", "rpart", "rlog", "spart", "ssqe", "rstd", "fpart",
 )  # fmt: skip
+PCIE_MAILBOXES = ("ar1_rdy", "ar1_done", "ar23_rdy", "ar23_done")
 BUFFERS = ("res1", "xbuf", "xq", "xqs", "hs", "inter", "inters")
+PCIE_BUFFERS = ("ar1_in", "ar1_out", "ar23_in", "ar23_out")
 
 
 def scratch_bytes(layout: dict) -> int:
@@ -217,25 +238,42 @@ def _half_bytes(tp: int = L.TP, blocks: int = BLOCKS):
     return scratch_bytes(lay) - guard.FLAG_BYTES
 
 
-def peer_buffer_bytes(tp: int = L.TP, blocks: int = BLOCKS) -> int:
-    """A rank's peer buffer: the guard flags, then both parities' regions."""
+def peer_buffer_bytes(
+    tp: int = L.TP, blocks: int = BLOCKS, pcie_ar: bool = False
+) -> int:
+    """A rank's uncached peer buffer: guard flags + either PCIe AR posted sync
+    flags or both parities' xGMI sentinel regions."""
+    if pcie_ar:
+        return AR_PCIE.flag_buffer_bytes()
     return guard.FLAG_BYTES + 2 * _half_bytes(tp, blocks)
 
 
-def arm_scratch(scratch, s: int, tp: int = L.TP, blocks: int = BLOCKS) -> None:
+def peer_payload_bytes(pcie_ar: bool = False) -> int:
+    """A rank's fine-grained IPC payload buffer (0 on xGMI)."""
+    return AR_PCIE.payload_buffer_bytes(S_MAX) if pcie_ar else 0
+
+
+def arm_scratch(
+    scratch, s: int, tp: int = L.TP, blocks: int = BLOCKS, pcie_ar: bool = False
+) -> None:
     """A width's scratch INTER / INTERS := the sentinel (`E.inter_ready`), once
     at allocation; every launch re-arms them at its end."""
-    lay = scratch_layout(s, tp, blocks)
+    lay = scratch_layout(s, tp, blocks, pcie_ar=pcie_ar)
     for name in ("inter", "inters"):
         off, n = lay[name]
         scratch[off : off + n].fill_(255)
 
 
-def arm_peer_regions(peer) -> None:
-    """The guard flags := 0 and every other word := all ones (an all-reduce
-    word's sentinel; a tag no step uses in the tagged-pair regions), once,
-    before any rank launches (the caller's barrier): readers re-arm what they
-    consume."""
+def arm_peer_regions(peer, pcie_ar: bool = False) -> None:
+    """Initialize peer memory before any rank launches:
+    - PCIe AR: zero uncached guard + posted arrival flags (tags start at 1)
+      and fine-grained payload buffer.
+    - xGMI: zero guard flags and fill sentinel regions with 0xFF."""
+    if pcie_ar:
+        peer.bytes.zero_()
+        if peer.payload_bytes is not None:
+            peer.payload_bytes.zero_()
+        return
     peer.bytes[: guard.FLAG_BYTES].zero_()
     peer.bytes[guard.FLAG_BYTES :].fill_(255)
 
@@ -263,13 +301,15 @@ _BUILT: dict = {}
 def build_layer(key: LayerBuild):
     if key in _BUILT:
         return _BUILT[key]
-    s, tp, blocks = key.tokens, key.tp, key.blocks
+    s, tp, blocks, pcie_ar = key.tokens, key.tp, key.blocks, key.pcie_ar
     L.need(tp in L.SUPPORTED_TPS, f"tp {tp} not in {L.SUPPORTED_TPS}")
     L.need(blocks in SUPPORTED_BLOCKS, f"blocks {blocks} not in {SUPPORTED_BLOCKS}")
     L.need(1 <= s <= S_MAX, f"{s} rows: the launch takes 1 .. {S_MAX}")
+    if pcie_ar:
+        L.need(tp == 8 and not key.tpx, "pcie_ar requires TP8 without TPX")
     core_k, local, si = L.core(tp), L.local(tp), L.si(tp)
     sp = L.s_pad(s)
-    scr = scratch_layout(s, tp, blocks)
+    scr = scratch_layout(s, tp, blocks, pcie_ar=pcie_ar)
 
     @fx.struct
     class OLds:
@@ -328,6 +368,7 @@ def build_layer(key: LayerBuild):
 
     keyed = key_tuple(key, SOURCES)
     name = f"ergo_mono_layer_tp{tp}_s{s}" + (f"_b{blocks}" if blocks != BLOCKS else "")
+    name += "_pcie" if pcie_ar else ""
     name += "_tpx" if tpx else ""
     name += "_mxsu" if key.shared_up_mxfp8 else ""
     name += "_mxsd" if key.shared_down_mxfp8 else ""
@@ -405,6 +446,7 @@ def build_layer(key: LayerBuild):
                 "packed": {"w_o": key.wo_packed, "w_qkv": key.wqkv_packed},
                 "tp": tp,
                 "blocks": blocks,
+                "pcie_ar": pcie_ar,
                 "core": core_k,
                 "local": local,
                 "slots": nslot,
@@ -439,7 +481,7 @@ def build_layer(key: LayerBuild):
                     "kof": lds.kof.ptr,
                     "scan": lds.scan.ptr,
                 },
-                "peer": _peers(peers, own, epoch, tp, blocks),
+                "peer": {} if pcie_ar else _peers(peers, own, epoch, tp, blocks),
                 "args": {
                     "core": core,
                     "residual": residual,
@@ -480,10 +522,15 @@ def build_layer(key: LayerBuild):
                     "kv": kv,
                 },
             }
-            for region in MAILBOXES:
+            for region in MAILBOXES + (PCIE_MAILBOXES if pcie_ar else ()):
                 c[region] = sreg(scratch, scr[region][0], region)
-            for buf in BUFFERS:
+            for buf in BUFFERS + (PCIE_BUFFERS if pcie_ar else ()):
                 c[buf] = scratch + fx.Int64(scr[buf][0])
+            if const_expr(pcie_ar):
+                c["peers_tab"] = peers
+                c["epoch"] = epoch
+                c["pcie_ctr_idx"] = guard.GUARD_WORDS + blocks
+                c["pcie_slot_bytes"] = AR_PCIE.slot_bytes(2 * S_MAX)
             c["cp"] = {
                 n: (sreg(scratch, scr[n][0], n), scr[n][1] // CP.COPIES)
                 for n in CP.FLAGS
@@ -510,33 +557,49 @@ def build_layer(key: LayerBuild):
                 if is_r:
                     issued = B.o_issue(c)
                     B.run_oproj(c, issued)
+                    if const_expr(pcie_ar):
+                        AR_PCIE.signal_ready(c, "ar1_rdy")
                     rops = R.router_loads(c, bid - R0)
                     B.wait_x(c)
                     R.stage_router(c, bid - R0, rops)
                 if is_u:
                     issued = B.o_issue(c)
                     B.run_oproj(c, issued)
+                    if const_expr(pcie_ar):
+                        AR_PCIE.signal_ready(c, "ar1_rdy")
                     uops = SH.up_loads(c, bid - U0)
                     B.wait_x(c)
                     SH.stage_up(c, bid - U0, uops)
                 if ~(is_r | is_u):
                     B.run_oproj(c, B.o_issue(c))
+                    if const_expr(pcie_ar):
+                        AR_PCIE.signal_ready(c, "ar1_rdy")
                 if bid < NRED:
+                    if const_expr(pcie_ar):
+                        AR_PCIE.run(c, "ar1_in", "ar1_out", "ar1_rdy", "ar1_done", s)
+                        AR_PCIE.wait_done(c, "ar1_done", s)
                     B.stage_attn_boundary(c, bid)
             else:
-                # 128-CU folding: CTAs 0..63 run attn_boundary; CTAs 64..127
+                # 128-CU folding: CTAs 0..63 run attn_boundary (with CTAs 0..ar_ctas-1
+                # running the 2-socket PCIe AR1 when pcie_ar=True); CTAs 64..127
                 # prefetch router weights during AR1, run router, then self-
                 # contained shared_up (zero SPART) while 0..63 start ug.
                 is_r = bid >= R0
                 if is_r:
                     issued = B.o_issue(c)
                     B.run_oproj(c, issued)
+                    if const_expr(pcie_ar):
+                        AR_PCIE.signal_ready(c, "ar1_rdy")
                     rops = R.router_loads(c, bid - R0)
                     B.wait_x(c)
                     R.stage_router(c, bid - R0, rops)
                     SH.stage_up_folded(c, bid - R0)
                 if ~is_r:
                     B.run_oproj(c, B.o_issue(c))
+                    if const_expr(pcie_ar):
+                        AR_PCIE.signal_ready(c, "ar1_rdy")
+                        AR_PCIE.run(c, "ar1_in", "ar1_out", "ar1_rdy", "ar1_done", s)
+                        AR_PCIE.wait_done(c, "ar1_done", s)
                     B.stage_attn_boundary(c, bid)
             # ---- the route and routed experts start immediately without
             # waiting for shared_up (CTAs 0..127 overlap ug with shared_up);
@@ -564,7 +627,14 @@ def build_layer(key: LayerBuild):
             if const_expr(tpx):
                 X.stage_enorm(c)
             X.stage_combine(c)
+            if const_expr(pcie_ar):
+                AR_PCIE.signal_ready(c, "ar23_rdy")
             if bid < NRED:
+                if const_expr(pcie_ar):
+                    AR_PCIE.run(
+                        c, "ar23_in", "ar23_out", "ar23_rdy", "ar23_done", 2 * s
+                    )
+                    AR_PCIE.wait_done(c, "ar23_done", 2 * s)
                 B.stage_ffn_boundary(c, bid)
                 # OUTF: for the next layer's front and the INTER re-arm
                 CP.publish(c, "outf", bid)

@@ -261,10 +261,11 @@ def _put_stats(c, region, j, t, mine, vals):
 
 
 def folds(c):
-    """At two-shot widths the column owner's task computes the row sums from
+    """At two-shot xGMI widths the column owner's task computes the row sums from
     the sum it broadcasts and pushes them to every rank (`push_stats`): no
-    separate stats round."""
-    return AR.two_shot(c["S"])
+    separate stats round. Under PCIe AR every rank already holds the full
+    reduced tensor locally, so stats stay 100% local in scratch."""
+    return (not c.get("pcie_ar", False)) and AR.two_shot(c["S"])
 
 
 @traced
