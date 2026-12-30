@@ -164,6 +164,31 @@ def test_every_reason_is_reported(refusals, monkeypatch):
     ], got
 
 
+@pytest.mark.parametrize(
+    "cus, blocks, refused",
+    [
+        (64, 128, True),
+        (128, 128, False),
+        (256, 256, False),
+    ],
+)
+def test_device_refusals_and_blocks_by_cu_count(monkeypatch, cus, blocks, refused):
+    from vllm.platforms import current_platform, rocm
+
+    monkeypatch.setattr(rocm, "get_cdna_version", lambda: 4)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(
+        current_platform, "num_compute_units", lambda idx=0: cus, raising=False
+    )
+    got = runtime._device_refusals()
+    if refused:
+        assert len(got) == 1 and f"the GPU has {cus}" in got[0], got
+    else:
+        assert got == [], got
+    assert runtime._device_blocks() == blocks
+
+
 # ---------------------------------------------------------------- KV insert
 
 
@@ -396,7 +421,8 @@ def test_expert_addressing_matches_aiters_shuffle():
 
 
 @pytest.mark.parametrize("tp", [4, 8])
-def test_scratch_and_peer_regions_do_not_overlap(tp):
+@pytest.mark.parametrize("blocks", [128, 256])
+def test_scratch_and_peer_regions_do_not_overlap(tp, blocks):
     pytest.importorskip("flydsl")
     from vllm.models.ergo.amd.mono.common import guard
     from vllm.models.ergo.amd.mono.layer import (
@@ -407,14 +433,15 @@ def test_scratch_and_peer_regions_do_not_overlap(tp):
     )
 
     for lay, start in [
-        (scratch_layout(s, tp), 0) for s in range(1, runtime.MAX_ROWS + 1)
-    ] + [(peer_layout(tp), guard.FLAG_BYTES)]:
+        (scratch_layout(s, tp, blocks), 0)
+        for s in range(1, runtime.MAX_ROWS + 1)
+    ] + [(peer_layout(tp, blocks), guard.FLAG_BYTES)]:
         spans = sorted(lay.values())
         assert spans[0][0] >= start
         assert all(o % 8 == 0 for o, _ in spans)
         assert all(a + n <= b for (a, n), (b, _) in zip(spans, spans[1:])), spans
-    assert peer_buffer_bytes(tp) >= guard.FLAG_BYTES + 2 * (
-        scratch_bytes(peer_layout(tp)) - guard.FLAG_BYTES
+    assert peer_buffer_bytes(tp, blocks) >= guard.FLAG_BYTES + 2 * (
+        scratch_bytes(peer_layout(tp, blocks)) - guard.FLAG_BYTES
     )
 
 
@@ -424,6 +451,7 @@ def test_scratch_and_peer_regions_do_not_overlap(tp):
         ({"tokens": 0}, "rows"),
         ({"tokens": L.MAX_TOKENS + 1}, "rows"),
         ({"tp": 2}, "tp 2"),
+        ({"blocks": 64}, "blocks 64"),
         ({"tokens": 16, "tpx": True}, "TPX takes"),
     ],
 )
@@ -435,6 +463,7 @@ def test_unbuildable_launches_are_refused(over, what):
         build_layer(LayerBuild(**{"tokens": 7, **over}))
 
 
+@pytest.mark.parametrize("blocks", [128, 256])
 @pytest.mark.parametrize(
     "key",
     [
@@ -449,7 +478,7 @@ def test_unbuildable_launches_are_refused(over, what):
         dict(tokens=7, tp=4),
     ],
 )
-def test_launch_compiles(key, monkeypatch):
+def test_launch_compiles(key, blocks, monkeypatch):
     """The builds the recipe and its options take compile for gfx950 (no
     launch: the GPU tests run them), on any host: FlyDSL's own target
     override."""
@@ -457,5 +486,7 @@ def test_launch_compiles(key, monkeypatch):
     from vllm.models.ergo.amd.mono.layer import ABI, LayerBuild, build_layer
 
     monkeypatch.setenv("FLYDSL_GPU_ARCH", "gfx950")
-    launch = build_layer(LayerBuild(**{"kv_block_size": 64, "eps": 1e-12, **key}))
+    launch = build_layer(
+        LayerBuild(**{"kv_block_size": 64, "eps": 1e-12, "blocks": blocks, **key})
+    )
     flyc.compile(launch, *[0] * len(ABI), compile_only=True)

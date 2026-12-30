@@ -11,7 +11,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import T
 
 from vllm.models.ergo.amd.mono import layout as L
-from vllm.models.ergo.amd.mono.base import WAVES, row_sum
+from vllm.models.ergo.amd.mono.base import BLOCKS, WAVES, row_sum
 from vllm.models.ergo.amd.mono.common import copies as CP
 from vllm.models.ergo.amd.mono.ops import (
     CM_DEV,
@@ -33,6 +33,65 @@ UP_CTAS = 128  # CTAs 128 .. 255
 
 def up_groups(tp: int = L.TP) -> int:
     return L.si(tp) // ROWS  # 64 (TP8), 128 (TP4)
+
+
+def up_ctas(blocks: int = BLOCKS) -> int:
+    """CTAs executing shared_up (128 at 256 CUs, 64 folded after router at 128 CUs)."""
+    return UP_CTAS if blocks == BLOCKS else L.NRED
+
+
+def uses_spart(tp: int = L.TP, blocks: int = BLOCKS) -> bool:
+    """Whether shared_up splits K across two CTAs via SPART."""
+    return blocks == BLOCKS and up_groups(tp) != UP_CTAS
+
+
+@traced
+def stage_up_folded(c, cta_idx):
+    """Self-contained shared_up on 64 CTAs (128-CU mode, CTAs 64..127 after router):
+    each CTA runs `up_groups(tp) // 64` groups (1 at TP8, 2 at TP4), computing both
+    K halves sequentially with zero SPART mailbox traffic."""
+    s, tid, lane, wave, red, si = (
+        c["S"],
+        c["tid"],
+        c["lane"],
+        c["wave"],
+        c["red"],
+        c["si"],
+    )
+    uctas = up_ctas(c["blocks"])
+    ng = up_groups(c["tp"]) // uctas
+    for g_idx in range_constexpr(ng):
+        rg = cta_idx + g_idx * uctas
+        ops0 = _wloads(c, "w_su", si, rg * ROWS, UP_K, ldk=H, k0=0)
+        ops1 = _wloads(c, "w_su", si, rg * ROWS, UP_K, ldk=H, k0=UP_K)
+        ops0 = _bf(c, "w_su", ops0)
+        accs0 = gemv.mfmas_global_tiles(lane, wave, c["xbuf"], H, 0, UP_K, s, ops0)
+        ops1 = _bf(c, "w_su", ops1)
+        accs1 = gemv.mfmas_global_tiles(lane, wave, c["xbuf"], H, UP_K, UP_K, s, ops1)
+        for tm in range_constexpr(len(accs0)):
+            acc = fx.Vector.from_elements(
+                [accs0[tm][d] + accs1[tm][d] for d in range(4)], fx.Float32
+            )
+            fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
+            gpu.barrier()
+            t_cnt = min(L.TILE_M, s - tm * L.TILE_M)
+            if tid < (ROWS // 2) * t_cnt:
+                rp, ti = tid % (ROWS // 2), tid // (ROWS // 2)
+                t = tm * L.TILE_M + ti
+                vs = []
+                for d in range_constexpr(2):
+                    v = bf16_round(row_sum(red, 2 * rp + d, ti))
+                    v = fx.max(v, fx.Float32(0.0))
+                    vs.append(v * v)
+                bo.buffer_store(
+                    bf16_pair(vs[0], vs[1]).bitcast(fx.Int32),
+                    rsrc(c["hs"]),
+                    (t * si + rg * ROWS + 2 * rp) // 2,
+                    cache_modifier=CM_DEV,
+                )
+            gpu.barrier()
+        CP.publish(c, "hsf", rg)
+        gpu.barrier()
 
 
 def up_loads(c, cta_idx):
@@ -242,6 +301,25 @@ def stage_down_pair(c, rg0, rg1, dops):
                 v1 = bf16_round(row_sum(red, 2 * rp + 1, i))
                 AR.push(c, "ar2", tm * L.TILE_M + i, rgd * ROWS + 2 * rp, [v0, v1])
             gpu.barrier()
+
+
+@traced
+def run_down_groups(c, dops):
+    """All shared-down row groups of this CTA (2 at 256 CUs, 4 at 128 CUs in
+    two pipelined pairs) -> bf16 partials -> every rank's AR2."""
+    bid, blocks = c["bid"], c["blocks"]
+    n_groups = DOWN_TASKS // blocks
+    cur = dops
+    for p in range_constexpr(0, n_groups, 2):
+        if const_expr(p + 2 < n_groups):
+            nxt = [
+                down_loads(c, bid + blocks * (p + 2)),
+                down_loads(c, bid + blocks * (p + 3)),
+            ]
+            stage_down_pair(c, bid + blocks * p, bid + blocks * (p + 1), cur)
+            cur = nxt
+        else:
+            stage_down_pair(c, bid + blocks * p, bid + blocks * (p + 1), cur)
 
 
 @traced
