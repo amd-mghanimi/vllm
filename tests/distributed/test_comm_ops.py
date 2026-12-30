@@ -726,6 +726,7 @@ def test_flashinfer_all_reduce_precedes_nccl(monkeypatch: pytest.MonkeyPatch) ->
     communicator.pynccl_comm = Mock(world_size=8)
     communicator.qr_comm = None
     communicator.hier_ar_comm = None
+    communicator.hier_ca_comm = None
     nccl_selector = Mock(return_value=True)
     monkeypatch.setattr(
         "vllm.distributed.device_communicators.cuda_communicator."
