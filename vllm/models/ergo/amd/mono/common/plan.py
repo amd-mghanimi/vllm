@@ -24,9 +24,9 @@ import msgspec
 from vllm.models.ergo.amd.mono.base import BLOCKS, THREADS, WAVES  # noqa: E402,F401
 
 
-def first_task(bid, base):
+def first_task(bid, base, blocks=BLOCKS):
     """Return CTA `bid`'s first task of a stage placed from CTA `base`."""
-    return (bid - base % BLOCKS + BLOCKS) % BLOCKS
+    return (bid - base % blocks + blocks) % blocks
 
 
 # ---------------------------------------------------------------- mailbox layouts

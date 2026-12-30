@@ -26,12 +26,13 @@ import flydsl.expr as fx
 import msgspec
 import torch
 from flydsl.compiler.protocol import dsl_size_of
-from flydsl.expr import const_expr
+from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Int32, Int64
 
 from vllm.models.ergo.amd.mono import layout as L
 from vllm.models.ergo.amd.mono.base import (
     BLOCKS,
+    SUPPORTED_BLOCKS,
     THREADS,
     WAVES,
     pair_layout,
@@ -71,6 +72,7 @@ _STREAM = fx.Stream(None)
 class LayerBuild(msgspec.Struct, frozen=True):
     tokens: int
     tp: int = L.TP
+    blocks: int = BLOCKS
     kv_block_size: int = 16
     eps: float = 1e-12
     # TP-sharded routed experts (`stages.tpx`): w13 / w13s / w2 / w2s are this
@@ -139,7 +141,7 @@ def step_tag(epoch, slot):
     return (e & ((1 << 22) - 1)) * TAG_SLOTS + slot + 1
 
 
-def scratch_layout(s: int, tp: int = L.TP) -> dict:
+def scratch_layout(s: int, tp: int = L.TP, blocks: int = BLOCKS) -> dict:
     """The mailbox regions (tagged pairs), then the plain buffers, 16 B
     aligned: RES1 (fp32 [S, H]), XBUF (bf16 [S, H]), XQ (e4m3 [S, H]), XQS
     (e8m0 [S, H / 32]), HS (bf16 [S, SI]), INTER (e4m3 [S TOPK, I]) and
@@ -154,8 +156,8 @@ def scratch_layout(s: int, tp: int = L.TP) -> dict:
             "stat2": NRED * s * B.STAT_SLOTS,
             "rpart": R.R_TASKS * s * L.ROWS,
             "rlog": s * L.EXPERTS,
-            "spart": up_groups * s * L.ROWS,
-            "ssqe": picks * BLOCKS,
+            "spart": up_groups * s * L.ROWS if SH.uses_spart(tp, blocks) else 0,
+            "ssqe": picks * blocks,
             "rstd": picks,
             "fpart": s * qr * F.PARTS,
         }.items()
@@ -192,7 +194,7 @@ PEER_REGIONS = ("ar1", "ar2", "ar3", "st1", "st2")
 TPX_REGIONS = ("tssqe", "tinter", "tinters")
 
 
-def peer_layout(tp: int = L.TP):
+def peer_layout(tp: int = L.TP, blocks: int = BLOCKS):
     """One parity's peer regions at the widest width: every rank's wo, shared
     and routed partials, `[src rank][token][hidden]` bf16 pairs; the column
     owners' row sums (`B.push_stats`, tagged pairs); then TPX's."""
@@ -202,7 +204,7 @@ def peer_layout(tp: int = L.TP):
     return pair_layout(
         [("ar1", ar), ("ar2", ar), ("ar3", ar), ("st1", st), ("st2", st)]
         + [
-            ("tssqe", picks * BLOCKS),
+            ("tssqe", picks * blocks),
             ("tinter", picks * L.INTER // 8),
             ("tinters", picks * E.INTERS_WORDS * 4 // 8),
         ],
@@ -210,20 +212,20 @@ def peer_layout(tp: int = L.TP):
     )
 
 
-def _half_bytes(tp: int = L.TP):
-    lay = peer_layout(tp)
+def _half_bytes(tp: int = L.TP, blocks: int = BLOCKS):
+    lay = peer_layout(tp, blocks)
     return scratch_bytes(lay) - guard.FLAG_BYTES
 
 
-def peer_buffer_bytes(tp: int = L.TP) -> int:
+def peer_buffer_bytes(tp: int = L.TP, blocks: int = BLOCKS) -> int:
     """A rank's peer buffer: the guard flags, then both parities' regions."""
-    return guard.FLAG_BYTES + 2 * _half_bytes(tp)
+    return guard.FLAG_BYTES + 2 * _half_bytes(tp, blocks)
 
 
-def arm_scratch(scratch, s: int, tp: int = L.TP) -> None:
+def arm_scratch(scratch, s: int, tp: int = L.TP, blocks: int = BLOCKS) -> None:
     """A width's scratch INTER / INTERS := the sentinel (`E.inter_ready`), once
     at allocation; every launch re-arms them at its end."""
-    lay = scratch_layout(s, tp)
+    lay = scratch_layout(s, tp, blocks)
     for name in ("inter", "inters"):
         off, n = lay[name]
         scratch[off : off + n].fill_(255)
@@ -238,11 +240,11 @@ def arm_peer_regions(peer) -> None:
     peer.bytes[guard.FLAG_BYTES :].fill_(255)
 
 
-def _peers(peers, own, epoch, tp: int):
+def _peers(peers, own, epoch, tp: int, blocks: int = BLOCKS):
     """This step's parity half of the peer regions: every rank's and this
     rank's own (`<region>_own`)."""
-    play = peer_layout(tp)
-    half = _half_bytes(tp)
+    play = peer_layout(tp, blocks)
+    half = _half_bytes(tp, blocks)
     par = uniform(ld_i32(epoch, 0)) & 1  # signed `% 2` is -1 once it wraps
     bases = peer_bases(peers, tp)
     out = {}
@@ -261,12 +263,13 @@ _BUILT: dict = {}
 def build_layer(key: LayerBuild):
     if key in _BUILT:
         return _BUILT[key]
-    s, tp = key.tokens, key.tp
+    s, tp, blocks = key.tokens, key.tp, key.blocks
     L.need(tp in L.SUPPORTED_TPS, f"tp {tp} not in {L.SUPPORTED_TPS}")
+    L.need(blocks in SUPPORTED_BLOCKS, f"blocks {blocks} not in {SUPPORTED_BLOCKS}")
     L.need(1 <= s <= S_MAX, f"{s} rows: the launch takes 1 .. {S_MAX}")
     core_k, local, si = L.core(tp), L.local(tp), L.si(tp)
     sp = L.s_pad(s)
-    scr = scratch_layout(s, tp)
+    scr = scratch_layout(s, tp, blocks)
 
     @fx.struct
     class OLds:
@@ -278,8 +281,9 @@ def build_layer(key: LayerBuild):
     class XqLds:
         xq: fx.Array[fx.Int32, E.xq_lds_words(s), 16]
 
-    hg = F.head_groups(s, tp)
-    L.need(F.N0 + F.heads(tp) * hg < BLOCKS, "no CTA past the heads")
+    hg = F.head_groups(s, tp, blocks)
+    ra0, ra1 = F.rearm_bounds(tp, hg, blocks)
+    L.need(ra0 < ra1, "no CTA past the heads")
     tpx = key.tpx
     if tpx:
         L.need(s <= L.TPX_MAX_TOKENS, f"TPX takes <= {L.TPX_MAX_TOKENS} rows")
@@ -289,7 +293,7 @@ def build_layer(key: LayerBuild):
 
     @fx.struct
     class YLds:
-        y: fx.Array[fx.Int32, E.y_lds_words(ylocal, sp), 16]
+        y: fx.Array[fx.Int32, E.y_lds_words(ylocal, sp, blocks), 16]
 
     @fx.union
     class StageLds:
@@ -319,9 +323,12 @@ def build_layer(key: LayerBuild):
         dsl_size_of(smem(4)) + dsl_size_of(StageLds) <= LDS_BYTES
     )
     Smem = smem(4 if dn_pairs else 2 if s <= L.TILE_M else 1)
+    lds_need = dsl_size_of(Smem) + dsl_size_of(StageLds)
+    L.need(lds_need <= LDS_BYTES, f"LDS {lds_need} B exceeds {LDS_BYTES} B")
 
     keyed = key_tuple(key, SOURCES)
-    name = f"ergo_mono_layer_tp{tp}_s{s}" + ("_tpx" if tpx else "")
+    name = f"ergo_mono_layer_tp{tp}_s{s}" + (f"_b{blocks}" if blocks != BLOCKS else "")
+    name += "_tpx" if tpx else ""
     name += "_mxsu" if key.shared_up_mxfp8 else ""
     name += "_mxsd" if key.shared_down_mxfp8 else ""
     name += "_pko" if key.wo_packed else ""
@@ -397,6 +404,7 @@ def build_layer(key: LayerBuild):
                 "mx": {"w_su": key.shared_up_mxfp8, "w_sd": key.shared_down_mxfp8},
                 "packed": {"w_o": key.wo_packed, "w_qkv": key.wqkv_packed},
                 "tp": tp,
+                "blocks": blocks,
                 "core": core_k,
                 "local": local,
                 "slots": nslot,
@@ -431,7 +439,7 @@ def build_layer(key: LayerBuild):
                     "kof": lds.kof.ptr,
                     "scan": lds.scan.ptr,
                 },
-                "peer": _peers(peers, own, epoch, tp),
+                "peer": _peers(peers, own, epoch, tp, blocks),
                 "args": {
                     "core": core,
                     "residual": residual,
@@ -493,31 +501,47 @@ def build_layer(key: LayerBuild):
                 }
             if tid < 4:
                 fx.ptr_store(fx.Int32(0), c["dnc"] + tid)
-            is_r = (bid >= R0) & (bid < R0 + R.R_TASKS)
-            is_u = (bid >= U0) & (bid < U0 + SH.UP_CTAS)
-            # ---- wo and its all-reduce push, then the router's and the shared
-            # up's weights (in flight in the AR1 window, not ahead of the wo
-            # operands every AR1 owner waits on), then the attention boundary
-            if is_r:
-                issued = B.o_issue(c)
-                B.run_oproj(c, issued)
-                rops = R.router_loads(c, bid - R0)
-                B.wait_x(c)
-                R.stage_router(c, bid - R0, rops)
-            if is_u:
-                issued = B.o_issue(c)
-                B.run_oproj(c, issued)
-                uops = SH.up_loads(c, bid - U0)
-                B.wait_x(c)
-                SH.stage_up(c, bid - U0, uops)
-            if ~(is_r | is_u):
-                B.run_oproj(c, B.o_issue(c))
-            if bid < NRED:
-                B.stage_attn_boundary(c, bid)
+            if const_expr(blocks == BLOCKS):
+                is_r = (bid >= R0) & (bid < R0 + R.R_TASKS)
+                is_u = (bid >= U0) & (bid < U0 + SH.UP_CTAS)
+                # ---- wo and its all-reduce push, then the router's and the shared
+                # up's weights (in flight in the AR1 window, not ahead of the wo
+                # operands every AR1 owner waits on), then the attention boundary
+                if is_r:
+                    issued = B.o_issue(c)
+                    B.run_oproj(c, issued)
+                    rops = R.router_loads(c, bid - R0)
+                    B.wait_x(c)
+                    R.stage_router(c, bid - R0, rops)
+                if is_u:
+                    issued = B.o_issue(c)
+                    B.run_oproj(c, issued)
+                    uops = SH.up_loads(c, bid - U0)
+                    B.wait_x(c)
+                    SH.stage_up(c, bid - U0, uops)
+                if ~(is_r | is_u):
+                    B.run_oproj(c, B.o_issue(c))
+                if bid < NRED:
+                    B.stage_attn_boundary(c, bid)
+            else:
+                # 128-CU folding: CTAs 0..63 run attn_boundary; CTAs 64..127
+                # prefetch router weights during AR1, run router, then self-
+                # contained shared_up (zero SPART) while 0..63 start ug.
+                is_r = bid >= R0
+                if is_r:
+                    issued = B.o_issue(c)
+                    B.run_oproj(c, issued)
+                    rops = R.router_loads(c, bid - R0)
+                    B.wait_x(c)
+                    R.stage_router(c, bid - R0, rops)
+                    SH.stage_up_folded(c, bid - R0)
+                if ~is_r:
+                    B.run_oproj(c, B.o_issue(c))
+                    B.stage_attn_boundary(c, bid)
             # ---- the route and routed experts start immediately without
-            # waiting for shared_up (CTAs 0..127 overlap ug with 128..255's
-            # shared_up); shared_down runs after run_down / stage_enorm so
-            # wait_hs is free, rstd hand-off is hidden, and AR2 overlaps combine.
+            # waiting for shared_up (CTAs 0..127 overlap ug with shared_up);
+            # shared_down runs after run_down / stage_enorm so wait_hs is free,
+            # rstd hand-off is hidden, and AR2 overlaps combine.
             B.wait_x(c)
             R.local_route(c)
             nu = R.load_union(c, tpx)
@@ -529,14 +553,14 @@ def build_layer(key: LayerBuild):
                 c,
                 nu,
                 w0,
-                lambda: [SH.down_loads(c, bid + BLOCKS * j) for j in range(2)],
+                lambda: [SH.down_loads(c, bid + blocks * j) for j in range(2)],
             )
             # TPX: the enorm on the CTAs that finish down first, after
             # their shared down
             if const_expr(not tpx):
                 X.stage_enorm(c)
             SH.wait_hs(c)
-            SH.stage_down_pair(c, bid, bid + BLOCKS, dops)
+            SH.run_down_groups(c, dops)
             if const_expr(tpx):
                 X.stage_enorm(c)
             X.stage_combine(c)
@@ -546,22 +570,35 @@ def build_layer(key: LayerBuild):
                 CP.publish(c, "outf", bid)
             # ---- the next layer's attention front (`front` != 0)
             if front != 0:
-                if (bid >= F.F0) & (bid < F.N0):
-                    fops = F.loads(c, bid - F.F0)
+                nctas = F.gemv_ctas(blocks)
+                ntasks = F.tasks(tp)
+                if (bid >= F.F0) & (bid < F.F0 + nctas):
+                    t0 = bid - F.F0
+                    fops = F.loads(c, t0)
                     F.wait_out(c)
-                    if const_expr(F.tasks(tp) > F.GEMV_CTAS):
-                        fops2 = F.loads(c, bid - F.F0 + F.GEMV_CTAS)
-                        F.stage_gemv(c, bid - F.F0, fops)
-                        F.stage_gemv(c, bid - F.F0 + F.GEMV_CTAS, fops2)
+                    full = ntasks // nctas
+                    rem = ntasks % nctas
+                    for m in range_constexpr(full - 1):
+                        fops_nxt = F.loads(c, t0 + (m + 1) * nctas)
+                        F.stage_gemv(c, t0 + m * nctas, fops)
+                        fops = fops_nxt
+                    if const_expr(rem > 0):
+                        last_tk = t0 + full * nctas
+                        if t0 < rem:
+                            fops_last = F.loads(c, last_tk)
+                            F.stage_gemv(c, t0 + (full - 1) * nctas, fops)
+                            F.stage_gemv(c, last_tk, fops_last)
+                        else:
+                            F.stage_gemv(c, t0 + (full - 1) * nctas, fops)
                     else:
-                        F.stage_gemv(c, bid - F.F0, fops)
-                if (bid >= F.N0) & (bid < F.N0 + F.heads(tp) * hg):
-                    h = bid - F.N0
+                        F.stage_gemv(c, t0 + (full - 1) * nctas, fops)
+                h0 = F.head_start(blocks)
+                if (bid >= h0) & (bid < h0 + F.heads(tp) * hg):
+                    h = bid - h0
                     F.stage_head(c, h % F.heads(tp), h // F.heads(tp), hg)
             # the CTAs past the heads re-arm INTER (`E.inter_ready`)
-            ra0 = F.N0 + F.heads(tp) * hg
-            if bid >= ra0:
-                E.stage_inter_rearm(c, bid - ra0, BLOCKS - ra0)
+            if (bid >= ra0) & (bid < ra1):
+                E.stage_inter_rearm(c, bid - ra0, ra1 - ra0)
 
     @flyc.jit
     def launch(
@@ -655,7 +692,7 @@ def build_layer(key: LayerBuild):
             front,
             rope,
             kv,
-        ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
+        ).launch(grid=(blocks,), block=(THREADS,), stream=stream)
 
     _BUILT[key] = launch
     return launch
