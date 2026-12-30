@@ -32,7 +32,7 @@ logger = init_logger(__name__)
 MAX_DEADLINE_S = 60.0
 MIN_DEADLINE_S = 5.0
 # the widest step the launch takes (the launch builds up to `layout.MAX_TOKENS`)
-MAX_ROWS = 16
+MAX_ROWS = 64
 FRONT_ABI = ("w_qkv", "q_norm_w", "k_norm_w", "cos_sin", "positions", "q_out", "k_out",
              "v_out", "kv_cache", "slot_mapping", "k_scale", "v_scale")  # fmt: skip
 
@@ -482,6 +482,10 @@ class ErgoMono:
             else set()
         )
         self.pcie_ar = _use_pcie_ar(self.tp_size, self.blocks) and not bool(tpx)
+        self.pcie_ar2_bf16 = self.pcie_ar and (
+            os.environ.get("VLLM_ERGO_MONO_PCIE_AR2_BF16", "0")
+            not in ("0", "false", "False", "")
+        )
         self.peer = PeerBuffer(
             peer_buffer_bytes(self.tp_size, self.blocks, pcie_ar=self.pcie_ar),
             tp.cpu_group,
@@ -515,6 +519,7 @@ class ErgoMono:
                 wo_packed=self.packed[0],
                 wqkv_packed=self.packed[1],
                 pcie_ar=self.pcie_ar,
+                pcie_ar2_bf16=self.pcie_ar2_bf16,
             )
             for s in self.widths
         }

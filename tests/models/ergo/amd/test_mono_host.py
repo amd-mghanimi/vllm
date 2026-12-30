@@ -48,15 +48,16 @@ def step(monkeypatch):
     return serves
 
 
-@pytest.mark.parametrize("seqs", [1, 2])
+@pytest.mark.parametrize("seqs", [1, 2, 4, 8])
 def test_verify_steps_of_one_and_two_sequences_run_mono(step, seqs):
     assert step(seqs * (K + 1))
 
 
 def test_decode_steps_run_mono_up_to_max_rows(step):
+    assert runtime.MAX_ROWS == 64
     assert all(step(rows) for rows in range(1, runtime.MAX_ROWS + 1))
     assert not step(runtime.MAX_ROWS + 1)
-    assert not step(3 * (K + 1))  # 21 rows: the stock model
+    assert not step(10 * (K + 1))  # 70 rows: the stock model
 
 
 def test_only_built_widths_run_mono(step):
@@ -590,9 +591,10 @@ def test_launch_compiles(key, blocks, monkeypatch):
     flyc.compile(launch, *[0] * len(ABI), compile_only=True)
 
 
-@pytest.mark.parametrize("tokens", [1, 7, 16])
+@pytest.mark.parametrize("tokens", [1, 7, 16, 28, 36, 56])
 def test_pcie_ar_launch_compiles(tokens, monkeypatch):
-    """128-CU TP8 cached-IPC 2-socket PCIe all-reduce builds compile for gfx950."""
+    """128-CU TP8 cached-IPC 2-socket PCIe all-reduce builds compile for gfx950
+    across decode and high-batch DSpark verify widths (S=1..56)."""
     flyc = pytest.importorskip("flydsl.compiler")
     from vllm.models.ergo.amd.mono.layer import ABI, LayerBuild, build_layer
 
@@ -605,6 +607,27 @@ def test_pcie_ar_launch_compiles(tokens, monkeypatch):
             kv_block_size=64,
             eps=1e-12,
             pcie_ar=True,
+        )
+    )
+    flyc.compile(launch, *[0] * len(ABI), compile_only=True)
+
+
+@pytest.mark.parametrize("tokens", [28, 56])
+def test_pcie_ar2_bf16_launch_compiles(tokens, monkeypatch):
+    """Optional BF16 cross-socket AR2 builds compile cleanly for high-batch S."""
+    flyc = pytest.importorskip("flydsl.compiler")
+    from vllm.models.ergo.amd.mono.layer import ABI, LayerBuild, build_layer
+
+    monkeypatch.setenv("FLYDSL_GPU_ARCH", "gfx950")
+    launch = build_layer(
+        LayerBuild(
+            tokens=tokens,
+            tp=8,
+            blocks=128,
+            kv_block_size=64,
+            eps=1e-12,
+            pcie_ar=True,
+            pcie_ar2_bf16=True,
         )
     )
     flyc.compile(launch, *[0] * len(ABI), compile_only=True)

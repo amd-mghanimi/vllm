@@ -197,10 +197,12 @@ def test_launch_widths_are_the_captured_decode_graphs(
 # and the next layer's input alike.
 BOUNDS = {"res_out": (0.9999, 6e-3), "out": (0.999, 6e-3)}
 
-# (tp, TP-sharded experts, MXFP8 shared up / down, widths): 1, 2, 3 and the
-# edges of `runtime.MAX_ROWS` (16); TP-sharded experts up to their widest (15).
+# (tp, TP-sharded experts, MXFP8 shared up / down, widths): 1, 2, 3, 16,
+# high-batch DSpark c4/c8 verify widths (28, 36, 56 up to MAX_ROWS=64);
+# TP-sharded experts up to their widest (15).
 CASES = {
     "tp8-ep": (8, False, (False, False), (1, 2, 3, 8, 15, 16)),
+    "tp8-ep-high-batch": (8, False, (False, False), (28, 36, 56)),
     "tp8-tpx": (8, True, (False, False), (1, 7, 15)),
     "tp8-ep-mxfp8": (8, False, (True, True), (7,)),
     "tp8-ep-mxfp8-down": (8, False, (False, True), (15,)),

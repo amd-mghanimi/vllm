@@ -52,10 +52,13 @@ FLAGS_BASE = guard.FLAG_BYTES
 
 
 def ar_ctas(rows: int) -> int:
-    """CTAs executing the PCIe collective (1 per XCD for small S, 2 per XCD for S>=16)."""
+    """CTAs executing the PCIe collective (1/XCD for small S, 2/XCD for medium,
+    4/XCD for large S >= 48 rows)."""
     if rows < 16:
         return 4
-    return 8
+    if rows < 48:
+        return 8
+    return 16
 
 
 def slot_bytes(max_ar_rows: int) -> int:
@@ -258,13 +261,15 @@ def _run_hca2(c, x_in, out, rows):
         )
     gpu.barrier()
 
-    # --- Lap 1 Reduce (deterministic 0,1,2,3) + Lap 2 Push (FP32) ---
+    # --- Lap 1 Reduce (deterministic 0,1,2,3) + Lap 2 Push (FP32 or BF16) ---
+    ar2_bf16 = c.get("pcie_ar2_bf16", False)
     partner_lap2_rsrc = rsrc(uniform64(partner_pay + fx.Int64(lap2_off)))
     my_lap1_rsrcs = [
         rsrc(uniform64(my_pay + fx.Int64(p * m_bytes))) for p in range(4)
     ]
     saved_lo = []
     saved_hi = []
+    saved_bf = []
     for i in range_constexpr(iters):
         v = base_v + i * THREADS + tid
         in_b = v < end_v
@@ -287,13 +292,27 @@ def _run_hca2(c, x_in, out, rows):
                 acc = [fs[j] for j in range(8)]
             else:
                 acc = [acc[j] + fs[j] for j in range(8)]
-        v_lo = fx.Vector.from_elements([acc[0], acc[1], acc[2], acc[3]], fx.Float32)
-        v_hi = fx.Vector.from_elements([acc[4], acc[5], acc[6], acc[7]], fx.Float32)
-        saved_lo.append(v_lo)
-        saved_hi.append(v_hi)
-        if in_b:
-            bo.buffer_store(v_lo, partner_lap2_rsrc, (v * 2) * 4, cache_modifier=0)
-            bo.buffer_store(v_hi, partner_lap2_rsrc, (v * 2 + 1) * 4, cache_modifier=0)
+        if const_expr(ar2_bf16):
+            v_bf = _pack_bf16x8(acc)
+            saved_bf.append(v_bf)
+            if in_b:
+                bo.buffer_store(v_bf, partner_lap2_rsrc, v * 4, cache_modifier=0)
+        else:
+            v_lo = fx.Vector.from_elements(
+                [acc[0], acc[1], acc[2], acc[3]], fx.Float32
+            )
+            v_hi = fx.Vector.from_elements(
+                [acc[4], acc[5], acc[6], acc[7]], fx.Float32
+            )
+            saved_lo.append(v_lo)
+            saved_hi.append(v_hi)
+            if in_b:
+                bo.buffer_store(
+                    v_lo, partner_lap2_rsrc, (v * 2) * 4, cache_modifier=0
+                )
+                bo.buffer_store(
+                    v_hi, partner_lap2_rsrc, (v * 2 + 1) * 4, cache_modifier=0
+                )
 
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
@@ -314,33 +333,52 @@ def _run_hca2(c, x_in, out, rows):
     for i in range_constexpr(iters):
         v = base_v + i * THREADS + tid
         if v < end_v:
-            r_lo = fx.Vector(
-                bo.buffer_load(
-                    my_lap2_rsrc,
-                    (v * 2) * 4,
-                    vec_width=4,
-                    dtype=T.f32,
-                    cache_modifier=CM_SYS,
+            if const_expr(ar2_bf16):
+                r_bf = fx.Vector(
+                    bo.buffer_load(
+                        my_lap2_rsrc,
+                        v * 4,
+                        vec_width=4,
+                        dtype=T.i32,
+                        cache_modifier=CM_SYS,
+                    )
                 )
-            )
-            r_hi = fx.Vector(
-                bo.buffer_load(
-                    my_lap2_rsrc,
-                    (v * 2 + 1) * 4,
-                    vec_width=4,
-                    dtype=T.f32,
-                    cache_modifier=CM_SYS,
+                s_f = _unpack_bf16x8(saved_bf[i])
+                r_f = _unpack_bf16x8(r_bf)
+                tot = [
+                    is_sock0.select(s_f[j], r_f[j]) + is_sock0.select(r_f[j], s_f[j])
+                    for j in range(8)
+                ]
+            else:
+                r_lo = fx.Vector(
+                    bo.buffer_load(
+                        my_lap2_rsrc,
+                        (v * 2) * 4,
+                        vec_width=4,
+                        dtype=T.f32,
+                        cache_modifier=CM_SYS,
+                    )
                 )
-            )
-            s_lo = saved_lo[i]
-            s_hi = saved_hi[i]
-            tot = [
-                is_sock0.select(s_lo[j], r_lo[j]) + is_sock0.select(r_lo[j], s_lo[j])
-                for j in range(4)
-            ] + [
-                is_sock0.select(s_hi[j], r_hi[j]) + is_sock0.select(r_hi[j], s_hi[j])
-                for j in range(4)
-            ]
+                r_hi = fx.Vector(
+                    bo.buffer_load(
+                        my_lap2_rsrc,
+                        (v * 2 + 1) * 4,
+                        vec_width=4,
+                        dtype=T.f32,
+                        cache_modifier=CM_SYS,
+                    )
+                )
+                s_lo = saved_lo[i]
+                s_hi = saved_hi[i]
+                tot = [
+                    is_sock0.select(s_lo[j], r_lo[j])
+                    + is_sock0.select(r_lo[j], s_lo[j])
+                    for j in range(4)
+                ] + [
+                    is_sock0.select(s_hi[j], r_hi[j])
+                    + is_sock0.select(r_hi[j], s_hi[j])
+                    for j in range(4)
+                ]
             bo.buffer_store(_pack_bf16x8(tot), out_rsrc, v * 4, cache_modifier=CM_DEV)
 
 
@@ -442,7 +480,8 @@ def _run_3stage(c, x_in, out, rows):
         )
     gpu.barrier()
 
-    # --- Stage 1 Reduce (deterministic 0,1,2,3) + Stage 2 (AR2) Push (FP32) ---
+    # --- Stage 1 Reduce (deterministic 0,1,2,3) + Stage 2 (AR2) Push ---
+    ar2_bf16 = c.get("pcie_ar2_bf16", False)
     my_rs_rsrcs = [
         rsrc(uniform64(my_pay + fx.Int64(rs_off + p * q_bytes))) for p in range(4)
     ]
@@ -452,6 +491,7 @@ def _run_3stage(c, x_in, out, rows):
 
     saved_lo = []
     saved_hi = []
+    saved_bf = []
     for i in range_constexpr(iters):
         idx = base_idx + i * THREADS + tid
         in_b = idx < end_idx
@@ -483,23 +523,38 @@ def _run_3stage(c, x_in, out, rows):
                 acc = [fs[j] for j in range(8)]
             else:
                 acc = [acc[j] + fs[j] for j in range(8)]
-        v_lo = fx.Vector.from_elements([acc[0], acc[1], acc[2], acc[3]], fx.Float32)
-        v_hi = fx.Vector.from_elements([acc[4], acc[5], acc[6], acc[7]], fx.Float32)
-        if const_expr(keep_regs):
-            saved_lo.append(v_lo)
-            saved_hi.append(v_hi)
-        if in_b:
-            bo.buffer_store(v_lo, partner_ar2_rsrc, (idx * 2) * 4, cache_modifier=0)
-            bo.buffer_store(
-                v_hi, partner_ar2_rsrc, (idx * 2 + 1) * 4, cache_modifier=0
+        if const_expr(ar2_bf16):
+            v_bf = _pack_bf16x8(acc)
+            if const_expr(keep_regs):
+                saved_bf.append(v_bf)
+            if in_b:
+                bo.buffer_store(v_bf, partner_ar2_rsrc, idx * 4, cache_modifier=0)
+                if const_expr(not keep_regs):
+                    bo.buffer_store(v_bf, my_self_ar2_rsrc, idx * 4, cache_modifier=0)
+        else:
+            v_lo = fx.Vector.from_elements(
+                [acc[0], acc[1], acc[2], acc[3]], fx.Float32
             )
-            if const_expr(not keep_regs):
+            v_hi = fx.Vector.from_elements(
+                [acc[4], acc[5], acc[6], acc[7]], fx.Float32
+            )
+            if const_expr(keep_regs):
+                saved_lo.append(v_lo)
+                saved_hi.append(v_hi)
+            if in_b:
                 bo.buffer_store(
-                    v_lo, my_self_ar2_rsrc, (idx * 2) * 4, cache_modifier=0
+                    v_lo, partner_ar2_rsrc, (idx * 2) * 4, cache_modifier=0
                 )
                 bo.buffer_store(
-                    v_hi, my_self_ar2_rsrc, (idx * 2 + 1) * 4, cache_modifier=0
+                    v_hi, partner_ar2_rsrc, (idx * 2 + 1) * 4, cache_modifier=0
                 )
+                if const_expr(not keep_regs):
+                    bo.buffer_store(
+                        v_lo, my_self_ar2_rsrc, (idx * 2) * 4, cache_modifier=0
+                    )
+                    bo.buffer_store(
+                        v_hi, my_self_ar2_rsrc, (idx * 2 + 1) * 4, cache_modifier=0
+                    )
 
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
@@ -525,53 +580,84 @@ def _run_3stage(c, x_in, out, rows):
         idx = base_idx + i * THREADS + tid
         in_b = idx < end_idx
         idx_c = fx.min(idx, q_vecs - 1)
-        r_lo = fx.Vector(
-            bo.buffer_load(
-                my_ar2_rsrc,
-                (idx_c * 2) * 4,
-                vec_width=4,
-                dtype=T.f32,
-                cache_modifier=CM_SYS,
-            )
-        )
-        r_hi = fx.Vector(
-            bo.buffer_load(
-                my_ar2_rsrc,
-                (idx_c * 2 + 1) * 4,
-                vec_width=4,
-                dtype=T.f32,
-                cache_modifier=CM_SYS,
-            )
-        )
-        if const_expr(keep_regs):
-            s_lo = saved_lo[i]
-            s_hi = saved_hi[i]
-        else:
-            s_lo = fx.Vector(
+        if const_expr(ar2_bf16):
+            r_bf = fx.Vector(
                 bo.buffer_load(
-                    my_self_ar2_rsrc,
+                    my_ar2_rsrc,
+                    idx_c * 4,
+                    vec_width=4,
+                    dtype=T.i32,
+                    cache_modifier=CM_SYS,
+                )
+            )
+            if const_expr(keep_regs):
+                s_bf = saved_bf[i]
+            else:
+                s_bf = fx.Vector(
+                    bo.buffer_load(
+                        my_self_ar2_rsrc,
+                        idx_c * 4,
+                        vec_width=4,
+                        dtype=T.i32,
+                        cache_modifier=0,
+                    )
+                )
+            s_f = _unpack_bf16x8(s_bf)
+            r_f = _unpack_bf16x8(r_bf)
+            tot = [
+                is_sock0.select(s_f[j], r_f[j]) + is_sock0.select(r_f[j], s_f[j])
+                for j in range(8)
+            ]
+        else:
+            r_lo = fx.Vector(
+                bo.buffer_load(
+                    my_ar2_rsrc,
                     (idx_c * 2) * 4,
                     vec_width=4,
                     dtype=T.f32,
-                    cache_modifier=0,
+                    cache_modifier=CM_SYS,
                 )
             )
-            s_hi = fx.Vector(
+            r_hi = fx.Vector(
                 bo.buffer_load(
-                    my_self_ar2_rsrc,
+                    my_ar2_rsrc,
                     (idx_c * 2 + 1) * 4,
                     vec_width=4,
                     dtype=T.f32,
-                    cache_modifier=0,
+                    cache_modifier=CM_SYS,
                 )
             )
-        tot = [
-            is_sock0.select(s_lo[j], r_lo[j]) + is_sock0.select(r_lo[j], s_lo[j])
-            for j in range(4)
-        ] + [
-            is_sock0.select(s_hi[j], r_hi[j]) + is_sock0.select(r_hi[j], s_hi[j])
-            for j in range(4)
-        ]
+            if const_expr(keep_regs):
+                s_lo = saved_lo[i]
+                s_hi = saved_hi[i]
+            else:
+                s_lo = fx.Vector(
+                    bo.buffer_load(
+                        my_self_ar2_rsrc,
+                        (idx_c * 2) * 4,
+                        vec_width=4,
+                        dtype=T.f32,
+                        cache_modifier=0,
+                    )
+                )
+                s_hi = fx.Vector(
+                    bo.buffer_load(
+                        my_self_ar2_rsrc,
+                        (idx_c * 2 + 1) * 4,
+                        vec_width=4,
+                        dtype=T.f32,
+                        cache_modifier=0,
+                    )
+                )
+            tot = [
+                is_sock0.select(s_lo[j], r_lo[j])
+                + is_sock0.select(r_lo[j], s_lo[j])
+                for j in range(4)
+            ] + [
+                is_sock0.select(s_hi[j], r_hi[j])
+                + is_sock0.select(r_hi[j], s_hi[j])
+                for j in range(4)
+            ]
         out_vec = _pack_bf16x8(tot)
         if const_expr(keep_regs):
             saved_out.append(out_vec)

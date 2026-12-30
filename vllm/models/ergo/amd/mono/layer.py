@@ -28,6 +28,7 @@ import torch
 from flydsl.compiler.protocol import dsl_size_of
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Int32, Int64
+from aiter.ops.flydsl.kernels import buffer_ops as bo
 
 from vllm.models.ergo.amd.mono import layout as L
 from vllm.models.ergo.amd.mono.base import (
@@ -40,6 +41,7 @@ from vllm.models.ergo.amd.mono.base import (
 )
 from vllm.models.ergo.amd.mono.common import copies as CP
 from vllm.models.ergo.amd.mono.common import guard
+from vllm.models.ergo.amd.mono.common.ops import clock
 from vllm.models.ergo.amd.mono.common.plan import kernel_sources, key_tuple
 from vllm.models.ergo.amd.mono.common.precompile import run_compiled
 from vllm.models.ergo.amd.mono.common.sync import (
@@ -48,7 +50,15 @@ from vllm.models.ergo.amd.mono.common.sync import (
     shift,
     sreg,
 )
-from vllm.models.ergo.amd.mono.ops import CM_DEV, CM_SYS, ld_i32, ld_ptr64, uniform
+from vllm.models.ergo.amd.mono.ops import (
+    CM_DEV,
+    CM_SYS,
+    ld_i32,
+    ld_ptr64,
+    rsrc,
+    traced,
+    uniform,
+)
 from vllm.models.ergo.amd.mono.stages import allreduce_pcie as AR_PCIE
 from vllm.models.ergo.amd.mono.stages import boundary as B
 from vllm.models.ergo.amd.mono.stages import experts as E
@@ -87,6 +97,10 @@ class LayerBuild(msgspec.Struct, frozen=True):
     wqkv_packed: bool = False
     # 8-GPU 2-socket cached-IPC PCIe collective (MI350P)
     pcie_ar: bool = False
+    # Cross-socket AR2 wire precision: False = exact FP32 (32B/8), True = BF16 (16B/8)
+    pcie_ar2_bf16: bool = False
+    # Optional CTA-0 s_memrealtime stage timestamps into scratch["prof"]
+    profile_stages: bool = False
 
 
 ABI = (
@@ -181,6 +195,7 @@ def scratch_layout(
         ("hs", s * si * 2),
         ("inter", picks * L.INTER),
         ("inters", picks * E.INTERS_WORDS * 4),
+        ("prof", 16 * 8),
     ]
     if pcie_ar:
         buf_items += [
@@ -202,7 +217,7 @@ MAILBOXES = (
     "stat1", "stat2", "rpart", "rlog", "spart", "ssqe", "rstd", "fpart",
 )  # fmt: skip
 PCIE_MAILBOXES = ("ar1_rdy", "ar1_done", "ar23_rdy", "ar23_done")
-BUFFERS = ("res1", "xbuf", "xq", "xqs", "hs", "inter", "inters")
+BUFFERS = ("res1", "xbuf", "xq", "xqs", "hs", "inter", "inters", "prof")
 PCIE_BUFFERS = ("ar1_in", "ar1_out", "ar23_in", "ar23_out")
 
 
@@ -295,6 +310,20 @@ def _peers(peers, own, epoch, tp: int, blocks: int = BLOCKS):
     return out
 
 
+@traced
+def _prof_mark(c, enabled, idx):
+    """Record 100 MHz `s_memrealtime` timestamp on CTA 0 tid 0 when enabled."""
+    if const_expr(enabled):
+        if (c["bid"] == 0) & (c["tid"] == 0):
+            t = clock()
+            bo.buffer_store(
+                fx.Int32(t), rsrc(c["prof"]), 2 * idx, cache_modifier=CM_DEV
+            )
+            bo.buffer_store(
+                fx.Int32(t >> 32), rsrc(c["prof"]), 2 * idx + 1, cache_modifier=CM_DEV
+            )
+
+
 _BUILT: dict = {}
 
 
@@ -317,10 +346,6 @@ def build_layer(key: LayerBuild):
             fx.Int32, s * (core_k + gemv.LDS_PAD) // 2 if s <= L.TILE_M else 1, 16
         ]
 
-    @fx.struct
-    class XqLds:
-        xq: fx.Array[fx.Int32, E.xq_lds_words(s), 16]
-
     hg = F.head_groups(s, tp, blocks)
     ra0, ra1 = F.rearm_bounds(tp, hg, blocks)
     L.need(ra0 < ra1, "no CTA past the heads")
@@ -330,10 +355,26 @@ def build_layer(key: LayerBuild):
     nexp = L.EXPERTS if tpx else local  # route flag entries
     nslot = TX.slots_max(s) if tpx else local  # union slots
     ylocal = TX.slots_cta(s, tp) if tpx else local  # a CTA's down slots
+    y_pick = (not tpx) and (s > L.TILE_M)
+
+    @fx.struct
+    class XqLds:
+        xq: fx.Array[fx.Int32, E.xq_lds_words(s, y_pick), 16]
 
     @fx.struct
     class YLds:
-        y: fx.Array[fx.Int32, E.y_lds_words(ylocal, sp, blocks), 16]
+        y: fx.Array[
+            fx.Int32,
+            E.y_pick_lds_words(s, blocks)
+            if y_pick
+            else E.y_lds_words(ylocal, sp, blocks),
+            16,
+        ]
+        # In `y_pick` mode, union `ssq`, `rstd`, and 2nd `red` half with `XqLds`
+        # so 16-token `XqLds` (132.25 KiB) + `Smem` fits cleanly in <= 156 KiB!
+        ssq: fx.Array[fx.Float32, ylocal * sp if y_pick else 1, 16]
+        rstd: fx.Array[fx.Float32, sp * L.TOPK if y_pick else 1, 16]
+        red1: fx.Array[fx.Float32, WAVES * 64 * 4 if y_pick else 1, 16]
 
     @fx.union
     class StageLds:
@@ -351,8 +392,8 @@ def build_layer(key: LayerBuild):
             expert: fx.Array[fx.Int32, nslot, 16]
             kof: fx.Array[fx.Int32, nslot * sp, 16]
             scan: fx.Array[fx.Int32, WAVES, 16]
-            ssq: fx.Array[fx.Float32, ylocal * sp, 16]
-            rstd: fx.Array[fx.Float32, sp * L.TOPK, 16]
+            ssq: fx.Array[fx.Float32, 1 if y_pick else ylocal * sp, 16]
+            rstd: fx.Array[fx.Float32, 1 if y_pick else sp * L.TOPK, 16]
             stats: fx.Array[fx.Float32, sp * B.STAT_SLOTS, 16]
             dnc: fx.Array[fx.Int32, 4, 16]  # `E.down_slot`'s counts by `red` pair
 
@@ -369,6 +410,8 @@ def build_layer(key: LayerBuild):
     keyed = key_tuple(key, SOURCES)
     name = f"ergo_mono_layer_tp{tp}_s{s}" + (f"_b{blocks}" if blocks != BLOCKS else "")
     name += "_pcie" if pcie_ar else ""
+    name += "_ar2bf16" if (pcie_ar and key.pcie_ar2_bf16) else ""
+    name += "_prof" if key.profile_stages else ""
     name += "_tpx" if tpx else ""
     name += "_mxsu" if key.shared_up_mxfp8 else ""
     name += "_mxsd" if key.shared_down_mxfp8 else ""
@@ -447,6 +490,8 @@ def build_layer(key: LayerBuild):
                 "tp": tp,
                 "blocks": blocks,
                 "pcie_ar": pcie_ar,
+                "pcie_ar2_bf16": pcie_ar and key.pcie_ar2_bf16,
+                "y_pick": y_pick,
                 "core": core_k,
                 "local": local,
                 "slots": nslot,
@@ -465,14 +510,15 @@ def build_layer(key: LayerBuild):
                 "poll": mb.poll,
                 "poll_masked": mb.poll_masked,
                 "red": lds.red.ptr,
+                "red1": st_lds.y.peek().red1.ptr if y_pick else lds.red.ptr,
                 "dn_pairs": dn_pairs,
                 "dnc": lds.dnc.ptr,
                 "rs": lds.rs.ptr,
                 "xl": st_lds.o.peek().xl.ptr,
                 "xq_lds": st_lds.xq.peek().xq.ptr,
                 "y_lds": st_lds.y.peek().y.ptr,
-                "ssq_lds": lds.ssq.ptr,
-                "rstd_lds": lds.rstd.ptr,
+                "ssq_lds": st_lds.y.peek().ssq.ptr if y_pick else lds.ssq.ptr,
+                "rstd_lds": st_lds.y.peek().rstd.ptr if y_pick else lds.rstd.ptr,
                 "stats": lds.stats.ptr,
                 "rt": {
                     "route": lds.route.ptr,
@@ -548,6 +594,8 @@ def build_layer(key: LayerBuild):
                 }
             if tid < 4:
                 fx.ptr_store(fx.Int32(0), c["dnc"] + tid)
+            prof = key.profile_stages
+            _prof_mark(c, prof, 0)
             if const_expr(blocks == BLOCKS):
                 is_r = (bid >= R0) & (bid < R0 + R.R_TASKS)
                 is_u = (bid >= U0) & (bid < U0 + SH.UP_CTAS)
@@ -596,11 +644,14 @@ def build_layer(key: LayerBuild):
                     SH.stage_up_folded(c, bid - R0)
                 if ~is_r:
                     B.run_oproj(c, B.o_issue(c))
+                    _prof_mark(c, prof, 1)
                     if const_expr(pcie_ar):
                         AR_PCIE.signal_ready(c, "ar1_rdy")
                         AR_PCIE.run(c, "ar1_in", "ar1_out", "ar1_rdy", "ar1_done", s)
                         AR_PCIE.wait_done(c, "ar1_done", s)
+                    _prof_mark(c, prof, 2)
                     B.stage_attn_boundary(c, bid)
+                    _prof_mark(c, prof, 3)
             # ---- the route and routed experts start immediately without
             # waiting for shared_up (CTAs 0..127 overlap ug with shared_up);
             # shared_down runs after run_down / stage_enorm so wait_hs is free,
@@ -608,8 +659,10 @@ def build_layer(key: LayerBuild):
             B.wait_x(c)
             R.local_route(c)
             nu = R.load_union(c, tpx)
+            _prof_mark(c, prof, 4)
             X = TX if tpx else E
             w0 = X.run_ug(c, nu)
+            _prof_mark(c, prof, 5)
             # the shared down's weights (EP: in flight under the last
             # slot; TPX: after the SSQE pushes)
             dops = X.run_down(
@@ -618,15 +671,19 @@ def build_layer(key: LayerBuild):
                 w0,
                 lambda: [SH.down_loads(c, bid + blocks * j) for j in range(2)],
             )
+            _prof_mark(c, prof, 6)
             # TPX: the enorm on the CTAs that finish down first, after
             # their shared down
             if const_expr(not tpx):
                 X.stage_enorm(c)
+            _prof_mark(c, prof, 7)
             SH.wait_hs(c)
             SH.run_down_groups(c, dops)
+            _prof_mark(c, prof, 8)
             if const_expr(tpx):
                 X.stage_enorm(c)
             X.stage_combine(c)
+            _prof_mark(c, prof, 9)
             if const_expr(pcie_ar):
                 AR_PCIE.signal_ready(c, "ar23_rdy")
             if bid < NRED:
@@ -635,9 +692,11 @@ def build_layer(key: LayerBuild):
                         c, "ar23_in", "ar23_out", "ar23_rdy", "ar23_done", 2 * s
                     )
                     AR_PCIE.wait_done(c, "ar23_done", 2 * s)
+                _prof_mark(c, prof, 10)
                 B.stage_ffn_boundary(c, bid)
                 # OUTF: for the next layer's front and the INTER re-arm
                 CP.publish(c, "outf", bid)
+                _prof_mark(c, prof, 11)
             # ---- the next layer's attention front (`front` != 0)
             if front != 0:
                 nctas = F.gemv_ctas(blocks)
@@ -648,20 +707,31 @@ def build_layer(key: LayerBuild):
                     F.wait_out(c)
                     full = ntasks // nctas
                     rem = ntasks % nctas
-                    for m in range_constexpr(full - 1):
-                        fops_nxt = F.loads(c, t0 + (m + 1) * nctas)
-                        F.stage_gemv(c, t0 + m * nctas, fops)
-                        fops = fops_nxt
-                    if const_expr(rem > 0):
-                        last_tk = t0 + full * nctas
-                        if t0 < rem:
-                            fops_last = F.loads(c, last_tk)
-                            F.stage_gemv(c, t0 + (full - 1) * nctas, fops)
-                            F.stage_gemv(c, last_tk, fops_last)
+                    if const_expr(s > L.TILE_M):
+                        # Avoid double-buffering two 64-VGPR wqkv tasks at S > 16
+                        F.stage_gemv(c, t0, fops)
+                        for m in range_constexpr(1, full):
+                            tk = t0 + m * nctas
+                            F.stage_gemv(c, tk, F.loads(c, tk))
+                        if const_expr(rem > 0):
+                            last_tk = t0 + full * nctas
+                            if t0 < rem:
+                                F.stage_gemv(c, last_tk, F.loads(c, last_tk))
+                    else:
+                        for m in range_constexpr(full - 1):
+                            fops_nxt = F.loads(c, t0 + (m + 1) * nctas)
+                            F.stage_gemv(c, t0 + m * nctas, fops)
+                            fops = fops_nxt
+                        if const_expr(rem > 0):
+                            last_tk = t0 + full * nctas
+                            if t0 < rem:
+                                fops_last = F.loads(c, last_tk)
+                                F.stage_gemv(c, t0 + (full - 1) * nctas, fops)
+                                F.stage_gemv(c, last_tk, fops_last)
+                            else:
+                                F.stage_gemv(c, t0 + (full - 1) * nctas, fops)
                         else:
                             F.stage_gemv(c, t0 + (full - 1) * nctas, fops)
-                    else:
-                        F.stage_gemv(c, t0 + (full - 1) * nctas, fops)
                 h0 = F.head_start(blocks)
                 if (bid >= h0) & (bid < h0 + F.heads(tp) * hg):
                     h = bid - h0
@@ -669,6 +739,7 @@ def build_layer(key: LayerBuild):
             # the CTAs past the heads re-arm INTER (`E.inter_ready`)
             if (bid >= ra0) & (bid < ra1):
                 E.stage_inter_rearm(c, bid - ra0, ra1 - ra0)
+            _prof_mark(c, prof, 12)
 
     @flyc.jit
     def launch(
