@@ -353,7 +353,11 @@ def scratch_views(mono, s: int) -> dict:
     from vllm.models.ergo.amd.mono.layer import scratch_layout
 
     lay = scratch_layout(
-        s, mono.tp_size, mono.blocks, pcie_ar=getattr(mono, "pcie_ar", False)
+        s,
+        mono.tp_size,
+        mono.blocks,
+        pcie_ar=getattr(mono, "pcie_ar", False),
+        split_mono=mono.keys[s].split_mono,
     )
     raw = mono.scratch[s]
 

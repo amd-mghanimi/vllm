@@ -33,8 +33,10 @@ MAX_DEADLINE_S = 60.0
 MIN_DEADLINE_S = 5.0
 # the widest step the launch takes on upstream 256-CU xGMI / TP4 vs 128-CU TP8 PCIe
 MAX_ROWS_XGMI = 16
-MAX_ROWS_PCIE = 112
+MAX_ROWS_PCIE = 224
 MAX_ROWS = MAX_ROWS_PCIE
+# default Split-Mono (`HA+HM+HB`) threshold on 128-CU TP8 PCIe (env overrideable)
+SPLIT_MIN_TOKENS = 112
 FRONT_ABI = ("w_qkv", "q_norm_w", "k_norm_w", "cos_sin", "positions", "q_out", "k_out",
              "v_out", "kv_cache", "slot_mapping", "k_scale", "v_scale")  # fmt: skip
 
@@ -138,6 +140,29 @@ def max_rows(
     if pcie_ar is None:
         pcie_ar = _use_pcie_ar(tp_size, blocks)
     return MAX_ROWS_PCIE if (blocks == 128 and pcie_ar) else MAX_ROWS_XGMI
+
+
+def use_split_mono(
+    tokens: int,
+    blocks: int,
+    pcie_ar: bool,
+    tp_size: int = 8,
+    tpx: bool = False,
+    split_min_tokens: int | None = None,
+) -> bool:
+    """Whether `tokens` dispatches to Split-Mono (`HA + 4-wave AGPR HM + HB`).
+
+    Restricted strictly to 128-CU TP8 PCIe (non-TPX). Widths past
+    `layout.SINGLE_MAX_TOKENS` (112) always use Split-Mono; widths at or above
+    `split_min_tokens` (default `SPLIT_MIN_TOKENS = 112`) also use Split-Mono."""
+    from . import layout as L
+
+    if not (pcie_ar and tp_size == 8 and blocks == 128 and not tpx):
+        return False
+    if tokens > L.SINGLE_MAX_TOKENS:
+        return True
+    thresh = SPLIT_MIN_TOKENS if split_min_tokens is None else split_min_tokens
+    return thresh > 0 and tokens >= thresh
 
 
 def _device_refusals() -> list[str]:
@@ -521,6 +546,10 @@ class ErgoMono:
             os.environ.get("VLLM_ERGO_MONO_PCIE_AR2_BF16", "0")
             not in ("0", "false", "False", "")
         )
+        split_env = os.environ.get("VLLM_ERGO_MONO_SPLIT_MIN_TOKENS")
+        self.split_min_tokens = (
+            int(split_env) if split_env is not None else SPLIT_MIN_TOKENS
+        )
         self.peer = PeerBuffer(
             peer_buffer_bytes(self.tp_size, self.blocks, pcie_ar=self.pcie_ar),
             tp.cpu_group,
@@ -555,13 +584,27 @@ class ErgoMono:
                 wqkv_packed=self.packed[1],
                 pcie_ar=self.pcie_ar,
                 pcie_ar2_bf16=self.pcie_ar2_bf16,
+                split_mono=use_split_mono(
+                    s,
+                    self.blocks,
+                    self.pcie_ar,
+                    tp_size=self.tp_size,
+                    tpx=s in tpx,
+                    split_min_tokens=self.split_min_tokens,
+                ),
             )
             for s in self.widths
         }
         self.scratch = {
             s: torch.zeros(
                 scratch_bytes(
-                    scratch_layout(s, self.tp_size, self.blocks, pcie_ar=self.pcie_ar)
+                    scratch_layout(
+                        s,
+                        self.tp_size,
+                        self.blocks,
+                        pcie_ar=self.pcie_ar,
+                        split_mono=self.keys[s].split_mono,
+                    )
                 ),
                 dtype=torch.uint8,
                 device=device,
@@ -569,7 +612,14 @@ class ErgoMono:
             for s in self.widths
         }
         for s, scratch in self.scratch.items():
-            arm_scratch(scratch, s, self.tp_size, self.blocks, pcie_ar=self.pcie_ar)
+            arm_scratch(
+                scratch,
+                s,
+                self.tp_size,
+                self.blocks,
+                pcie_ar=self.pcie_ar,
+                split_mono=self.keys[s].split_mono,
+            )
         n = len(model.layers)
         self.tensors = {
             i: _layer_tensors(
@@ -615,7 +665,12 @@ class ErgoMono:
         }
         # every width compiles now, before the KV cache and graph capture
         for key in self.keys.values():
-            compile_only(build_layer(key))
+            if key.split_mono:
+                from .split import compile_split_layer
+
+                compile_split_layer(key)
+            else:
+                compile_only(build_layer(key))
         # the KV mode of each layer a launch's front writes (`_kv_target`)
         self.kv_modes: dict[int, int] = {}
         # each MoE layer hands a step the launch serves to it (`__call__`)
