@@ -115,6 +115,8 @@ class LayerBuild(msgspec.Struct, frozen=True):
     pcie_ar_xcd_mask: int = 0
     # Early-RS-only AR2 (skip AG4(shared)) + pre-AG4 shared-norm fusion in AR3 + 4-stat ffn_boundary
     pcie_ar_fused_ar2: bool = True
+    # Split-Mono (`HA + HM + HB`, 4-wave 512-reg AGPR HM, supports S up to 224)
+    split_mono: bool = False
 
 
 def use_fused_ar2(key: LayerBuild) -> bool:
@@ -190,7 +192,11 @@ def step_tag(epoch, slot):
 
 
 def scratch_layout(
-    s: int, tp: int = L.TP, blocks: int = BLOCKS, pcie_ar: bool = False
+    s: int,
+    tp: int = L.TP,
+    blocks: int = BLOCKS,
+    pcie_ar: bool = False,
+    split_mono: bool = False,
 ) -> dict:
     """The mailbox regions (tagged pairs), then the plain buffers, 16 B
     aligned: RES1 (fp32 [S, H]), XBUF (bf16 [S, H]), XQ (e4m3 [S, H]), XQS
@@ -200,6 +206,7 @@ def scratch_layout(
     si = L.si(tp)
     up_groups = SH.up_groups(tp)
     qr = F.qkv_rows(tp)
+    rdy_slots = max(16, -(-s // WAVES))
     mb_items = [
         ("stat1", NRED * s * B.STAT_SLOTS),
         ("stat2", NRED * s * B.STAT_SLOTS),
@@ -209,15 +216,15 @@ def scratch_layout(
         ("ssqe", picks * blocks),
         ("rstd", picks),
         ("fpart", s * qr * F.PARTS),
-        ("route_rdy", 16),
-        ("bstat1_rdy", 16),
-        ("bstat2_rdy", 16),
+        ("route_rdy", rdy_slots),
+        ("bstat1_rdy", rdy_slots),
+        ("bstat2_rdy", rdy_slots),
     ]
     if pcie_ar:
         mb_items += [
             ("ar1_rdy", blocks),
             ("ar1_done", AR_PCIE.MAX_AR_CTAS),
-            ("ar2_rdy", NRED),
+            ("ar2_rdy", blocks if split_mono else NRED),
             ("ar2_done", AR_PCIE.MAX_AR_CTAS),
             ("ar23_rdy", blocks),
             ("ar23_done", AR_PCIE.MAX_AR_CTAS),
@@ -242,15 +249,24 @@ def scratch_layout(
             ("ar1_out", s * H * 2),
             ("ar23_in", 2 * s * H * 2),
             ("ar23_out", 2 * s * H * 2),
-            ("ug_ctr", 16 * 4),
+            ("ug_ctr", 32 * 4),
             ("ar_xcd_ctr", AR_PCIE.XCD_CTR_WORDS * 4),
             ("ar2_ssq_w", S_MAX * 4 * 4),
+        ]
+    if split_mono:
+        so = R.sched_offsets(s, L.local(tp), 64)
+        buf_items += [
+            ("sched_g", so["total_words"] * 4),
+            ("ready_g", so["max_ut"] * 64 * 4),
+            ("y_scr", s * L.TOPK * (H // 2) * 4),
+            ("ar_claim", AR_PCIE.CLAIM_WORDS * 4),
         ]
     for name, nbytes in buf_items:
         lay |= pair_layout([(name, nbytes // 8)], 16, scratch_bytes(lay))
     # the ready flags, `common.copies` copies each
     b_flags = blocks if (pcie_ar and blocks == 128 and s > L.TILE_M) else NRED
-    for name, pairs in (("xqf", b_flags), ("hsf", up_groups), ("outf", b_flags)):
+    hs_flags = blocks if split_mono else up_groups
+    for name, pairs in (("xqf", b_flags), ("hsf", hs_flags), ("outf", b_flags)):
         nbytes = CP.COPIES * CP.stride(pairs * 8)
         lay |= pair_layout([(name, nbytes // 8)], 256, scratch_bytes(lay))
     return lay
@@ -282,6 +298,7 @@ PCIE_BUFFERS = (
     "ar_xcd_ctr",
     "ar2_ssq_w",
 )
+SPLIT_BUFFERS = ("sched_g", "ready_g", "y_scr", "ar_claim")
 
 
 def scratch_bytes(layout: dict) -> int:
@@ -333,11 +350,16 @@ def peer_payload_bytes(pcie_ar: bool = False) -> int:
 
 
 def arm_scratch(
-    scratch, s: int, tp: int = L.TP, blocks: int = BLOCKS, pcie_ar: bool = False
+    scratch,
+    s: int,
+    tp: int = L.TP,
+    blocks: int = BLOCKS,
+    pcie_ar: bool = False,
+    split_mono: bool = False,
 ) -> None:
     """A width's scratch INTER / INTERS := the sentinel (`E.inter_ready`), once
     at allocation; every launch re-arms them at its end."""
-    lay = scratch_layout(s, tp, blocks, pcie_ar=pcie_ar)
+    lay = scratch_layout(s, tp, blocks, pcie_ar=pcie_ar, split_mono=split_mono)
     for name in ("inter", "inters"):
         off, n = lay[name]
         scratch[off : off + n].fill_(255)
@@ -407,12 +429,20 @@ _BUILT: dict = {}
 
 
 def build_layer(key: LayerBuild):
+    if key.split_mono:
+        from vllm.models.ergo.amd.mono.split import build_split_layer
+
+        return build_split_layer(key)
     if key in _BUILT:
         return _BUILT[key]
     s, tp, blocks, pcie_ar = key.tokens, key.tp, key.blocks, key.pcie_ar
     L.need(tp in L.SUPPORTED_TPS, f"tp {tp} not in {L.SUPPORTED_TPS}")
     L.need(blocks in SUPPORTED_BLOCKS, f"blocks {blocks} not in {SUPPORTED_BLOCKS}")
-    L.need(1 <= s <= S_MAX, f"{s} rows: the launch takes 1 .. {S_MAX}")
+    L.need(
+        1 <= s <= L.SINGLE_MAX_TOKENS,
+        f"{s} rows: single-kernel launch takes 1 .. {L.SINGLE_MAX_TOKENS} "
+        f"(use split_mono for > {L.SINGLE_MAX_TOKENS})",
+    )
     if pcie_ar:
         L.need(tp == 8 and not key.tpx, "pcie_ar requires TP8 without TPX")
     if s > L.TILE_M:
@@ -1167,11 +1197,28 @@ def run_layer(
     key: LayerBuild, tensors: dict, *, scratch, peers, rank, epoch, layer,
     front=False, rope=False, kv=0,
 ):  # fmt: skip
-    """One launch: `tensors` maps every tensor name of `ABI` to its tensor
+    """One launch (or 3 CUDA-graphed launches `HA -> HM -> HB` when `key.split_mono`):
+    `tensors` maps every tensor name of `ABI` to its tensor
     (vLLM's weights in place). `front`: also the next layer's q, k, v (its
     `w_qkv` ... `v_out`; without it they are any tensors), `rope` on a
     sliding-window next layer; `kv` 1 (bf16) / 2 (fp8): also k, v into the
     next layer's `kv_cache` at `slot_mapping` (0: the attention does it)."""
+    if key.split_mono:
+        from vllm.models.ergo.amd.mono.split import run_split_layer
+
+        run_split_layer(
+            key,
+            tensors,
+            scratch=scratch,
+            peers=peers,
+            rank=rank,
+            epoch=epoch,
+            layer=layer,
+            front=front,
+            rope=rope,
+            kv=kv,
+        )
+        return
     vals = {n: t.data_ptr() for n, t in tensors.items()}
     vals |= {
         "scratch": scratch.data_ptr(),

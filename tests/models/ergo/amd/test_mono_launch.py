@@ -202,11 +202,11 @@ def test_launch_widths_are_the_captured_decode_graphs(
 BOUNDS = {"res_out": (0.9999, 6e-3), "out": (0.999, 6e-3)}
 
 # (tp, TP-sharded experts, MXFP8 shared up / down, widths): 1, 2, 3, 16,
-# high-batch DSpark c4/c8/c16 verify widths (28, 36, 56, 72, 112 on 128-CU
+# high-batch DSpark c4/c8/c16/c24/c32 verify widths (28..224 on 128-CU
 # TP8 PCIe); TP-sharded experts up to their widest (15).
 CASES = {
     "tp8-ep": (8, False, (False, False), (1, 2, 3, 8, 15, 16)),
-    "tp8-ep-high-batch": (8, False, (False, False), (28, 36, 56, 72, 112)),
+    "tp8-ep-high-batch": (8, False, (False, False), (28, 36, 56, 72, 112, 168, 224)),
     "tp8-tpx": (8, True, (False, False), (1, 7, 15)),
     "tp8-ep-mxfp8": (8, False, (True, True), (7,)),
     "tp8-ep-mxfp8-down": (8, False, (False, True), (15,)),
@@ -399,7 +399,9 @@ def _check_layer(
         _device_blocks,
         _tpx_tensors,
         _use_pcie_ar,
+        use_split_mono,
     )
+    from vllm.models.ergo.amd.mono.split import compile_split_layer
 
     blocks = _device_blocks()
     pcie_ar = _use_pcie_ar(tp, blocks) and not tpx
@@ -436,6 +438,7 @@ def _check_layer(
     failures = []
     try:
         for s in widths:
+            split_mono = use_split_mono(s, blocks, pcie_ar, tp_size=tp, tpx=tpx)
             key = K.LayerBuild(
                 tokens=s,
                 tp=tp,
@@ -447,15 +450,25 @@ def _check_layer(
                 wo_packed=packed,
                 wqkv_packed=packed,
                 pcie_ar=pcie_ar,
+                split_mono=split_mono,
             )
             # every rank compiles before the first launch's waits start
-            compile_only(K.build_layer(key))
+            if split_mono:
+                compile_split_layer(key)
+            else:
+                compile_only(K.build_layer(key))
             scratch = torch.zeros(
-                K.scratch_bytes(K.scratch_layout(s, tp, blocks, pcie_ar=pcie_ar)),
+                K.scratch_bytes(
+                    K.scratch_layout(
+                        s, tp, blocks, pcie_ar=pcie_ar, split_mono=split_mono
+                    )
+                ),
                 dtype=torch.uint8,
                 device=device,
             )
-            K.arm_scratch(scratch, s, tp, blocks, pcie_ar=pcie_ar)
+            K.arm_scratch(
+                scratch, s, tp, blocks, pcie_ar=pcie_ar, split_mono=split_mono
+            )
             for step in range(STEPS):
                 failures += _check_step(
                     me, key, tensors, scratch, peer, epoch, step, kv_past_4gib

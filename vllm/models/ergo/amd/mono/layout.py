@@ -68,8 +68,9 @@ COLS = 128  # hidden columns a boundary task owns
 NRED = HIDDEN // COLS  # 64 boundary tasks
 QBLOCK = 32  # an MX block
 
-# rows a launch: up to seven 16-row MFMA token tiles (supports DSpark c16 S=72/112)
-MAX_TOKENS = 112
+# rows a launch: up to 14 x 16-row MFMA token tiles (c16..c32 S=112..224 via Split-Mono)
+MAX_TOKENS = 224
+SINGLE_MAX_TOKENS = 112
 # rows a TP-sharded experts launch: a 16-row build's LDS exceeds what a CTA
 # can use
 TPX_MAX_TOKENS = TILE_M - 1
