@@ -153,6 +153,19 @@ def memrealtime():
     return fx.Int64(llvm.call_intrinsic(T.i64, "llvm.amdgcn.s.memrealtime", [], [], []))
 
 
+def read_xcd_id():
+    """Physical XCD index (`HW_REG_XCC_ID`) of the current workgroup, wave-uniform."""
+    return fx.Int32(
+        llvm.inline_asm(
+            T.i32,
+            [],
+            "s_getreg_b32 $0, hwreg(HW_REG_XCC_ID, 0, 4)\n\ts_waitcnt lgkmcnt(0)",
+            "=s",
+            has_side_effects=True,
+        )
+    )
+
+
 def uniform(v):
     """The first active lane's Int32, wave-uniform in an SGPR."""
     return fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(v).ir_value()))

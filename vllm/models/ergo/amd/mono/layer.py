@@ -107,8 +107,31 @@ class LayerBuild(msgspec.Struct, frozen=True):
     weight_nt: bool = True
     # Optional CTA-0 s_memrealtime stage timestamps into scratch["prof"]
     profile_stages: bool = False
-    # Max AR worker CTAs for AR1/AR3 (4 at S<16, 8 at S<=64, 16 at S>64); AR2 uses cap=8
-    pcie_ar_cap: int = 16
+    # Max AR worker CTAs for AR1/AR3 (4 at S<16, 8 at S==16, 32 at S>16); AR2 uses cap=8
+    pcie_ar_cap: int = 32
+    # Single buffer_wbl2 per active XCD per AR stage
+    pcie_ar_xcd_release: bool = True
+    # 4-bit mask of active physical XCDs for PCIe AR workers (0 = auto: 0b0101 for S>16 else 15)
+    pcie_ar_xcd_mask: int = 0
+    # Early-RS-only AR2 (skip AG4(shared)) + pre-AG4 shared-norm fusion in AR3 + 4-stat ffn_boundary
+    pcie_ar_fused_ar2: bool = True
+
+
+def use_fused_ar2(key: LayerBuild) -> bool:
+    """Whether early-RS-only AR2 + pre-AG4 shared-norm fusion activates.
+
+    Restricted strictly to 128-CU TP8 PCIe AR at `tokens > TILE_M` with
+    `tokens % 4 == 0`, leaving 256-CU xGMI and `tokens <= 16` untouched.
+    """
+    return bool(
+        key.pcie_ar_fused_ar2
+        and key.pcie_ar
+        and key.tp == 8
+        and key.blocks == 128
+        and not key.tpx
+        and key.tokens > L.TILE_M
+        and (key.tokens % 4 == 0)
+    )
 
 
 ABI = (
@@ -220,6 +243,8 @@ def scratch_layout(
             ("ar23_in", 2 * s * H * 2),
             ("ar23_out", 2 * s * H * 2),
             ("ug_ctr", 16 * 4),
+            ("ar_xcd_ctr", AR_PCIE.XCD_CTR_WORDS * 4),
+            ("ar2_ssq_w", S_MAX * 4 * 4),
         ]
     for name, nbytes in buf_items:
         lay |= pair_layout([(name, nbytes // 8)], 16, scratch_bytes(lay))
@@ -248,7 +273,15 @@ BUFFERS = (
     "res1", "xbuf", "xq", "xqs", "hs", "inter", "inters",
     "route_g", "bstat_g", "prof",
 )  # fmt: skip
-PCIE_BUFFERS = ("ar1_in", "ar1_out", "ar23_in", "ar23_out", "ug_ctr")
+PCIE_BUFFERS = (
+    "ar1_in",
+    "ar1_out",
+    "ar23_in",
+    "ar23_out",
+    "ug_ctr",
+    "ar_xcd_ctr",
+    "ar2_ssq_w",
+)
 
 
 def scratch_bytes(layout: dict) -> int:
@@ -495,7 +528,16 @@ def build_layer(key: LayerBuild):
     name += "_ar2bf16" if (pcie_ar and key.pcie_ar2_bf16) else ""
     name += "_nont" if not key.weight_nt else ""
     name += "_prof" if key.profile_stages else ""
-    name += f"_ar{key.pcie_ar_cap}" if key.pcie_ar_cap != 16 else ""
+    name += f"_ar{key.pcie_ar_cap}" if key.pcie_ar_cap != 32 else ""
+    xcd_mask = (
+        (0b0101 if s > L.TILE_M else 15)
+        if key.pcie_ar_xcd_mask == 0
+        else key.pcie_ar_xcd_mask
+    )
+    fused_ar2 = use_fused_ar2(key)
+    name += "_noxcdrel" if (pcie_ar and not key.pcie_ar_xcd_release) else ""
+    name += f"_xm{xcd_mask}" if (pcie_ar and xcd_mask != 15) else ""
+    name += "_far2" if fused_ar2 else ""
     name += "_tpx" if tpx else ""
     name += "_mxsu" if key.shared_up_mxfp8 else ""
     name += "_mxsd" if key.shared_down_mxfp8 else ""
@@ -579,6 +621,9 @@ def build_layer(key: LayerBuild):
                 "early_ar2": early_ar2,
                 "weight_nt": key.weight_nt,
                 "pcie_ar_cap": key.pcie_ar_cap,
+                "pcie_ar_xcd_release": key.pcie_ar_xcd_release,
+                "pcie_ar_xcd_mask": xcd_mask,
+                "fused_ar2": fused_ar2,
                 "max_ut": max_ut,
                 "prof_en": key.profile_stages,
                 "prof_slots": PROF_SLOTS,
@@ -799,6 +844,7 @@ def build_layer(key: LayerBuild):
                             n_producers=NRED,
                             zero_copy=True,
                             ar_cap=8,
+                            rs_only_ssq=fused_ar2,
                         )
                         _prof_mark(c, prof, 26)
                 else:
@@ -916,6 +962,7 @@ def build_layer(key: LayerBuild):
                         seq0 + 2,
                         prof_base=16,
                         zero_copy=True,
+                        fuse_shared=fused_ar2,
                     )
                 AR_PCIE.wait_done(c, "ar23_done", s)
                 if (bid == 0) & (tid < 16):
