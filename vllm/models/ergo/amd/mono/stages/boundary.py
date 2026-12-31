@@ -707,9 +707,13 @@ def stage_attn_boundary_split(c):
 def stage_ffn_boundary_split(c):
     """128-CTA token-split `stage_ffn_boundary`: CTAs 0..63 own `[0, s0)` and
     CTAs 64..127 own `[s0, s)`. Caches Pass-1 `(ar2, ar3, res1)` in `BLds.bcache`
-    so Pass-2 does ZERO `CM_SYS` re-reads and ZERO `res1` re-reads!"""
+    so Pass-2 does ZERO `CM_SYS` re-reads and ZERO `res1` re-reads.
+    When `c['fused_ar2']` is True, `AR3` already folded
+    `bf16(routed + bf16(shared * r3 * shared_scale))` before AG4, so Pass-1 reads
+    only `ar3` (50% less `CM_SYS` traffic) and reduces only 4 stats instead of 10."""
     s, tid, bid, lane, wave = c["S"], c["tid"], c["bid"], c["lane"], c["wave"]
     a = c["args"]
+    fused_ar2 = c.get("fused_ar2", False)
     s0 = split_s0(s)
     np_max = split_max_passes(s)
     is_hi = bid >= NRED
@@ -717,7 +721,8 @@ def stage_ffn_boundary_split(c):
     t_start = is_hi.select(fx.Int32(s0), fx.Int32(0))
     t_end = is_hi.select(fx.Int32(s), fx.Int32(s0))
     col = j * COLS + 2 * lane
-    ss0, ss1 = _f2(a["shared_scale"], col)
+    if const_expr(not fused_ar2):
+        ss0, ss1 = _f2(a["shared_scale"], col)
     pw0, pw1 = _f2(a["post_ffn_w"], col)
     bc0, bc1 = _f2(a["ffn_bc"], col)
     rc0, rc1 = _f2(a["ffn_rc"], col)
@@ -729,37 +734,59 @@ def stage_ffn_boundary_split(c):
         t = fx.min(tt, s - 1)
         live = tt < t_end
         x0, x1 = _f2(c["res1"], t * H + col)
-        (s0_v, s1_v), (g0, g1) = AR.reduce_many(
-            c, [("ar2", t, col, live), ("ar3", t, col, live)]
-        )
-        s0_v, s1_v = bf16_round(s0_v), bf16_round(s1_v)
-        g0, g1 = bf16_round(g0), bf16_round(g1)
-        fx.ptr_store(
-            fx.Vector.from_elements(
-                [
-                    _pair(s0_v, s1_v),
-                    _pair(g0, g1),
-                    x0.bitcast(fx.Int32),
-                    x1.bitcast(fx.Int32),
-                ],
-                fx.Int32,
-            ),
-            bcache + (p * THREADS + tid) * 4,
-        )
-        n0, n1 = s0_v * ss0, s1_v * ss1
         q0, q1 = rc0 * x0, rc1 * x1
-        sums = [
-            s0_v * s0_v + s1_v * s1_v,
-            g0 * g0 + g1 * g1,
-            g0 * n0 + g1 * n1,
-            n0 * n0 + n1 * n1,
-            pp0 * g0 * g0 + pp1 * g1 * g1,
-            pp0 * g0 * n0 + pp1 * g1 * n1,
-            pp0 * n0 * n0 + pp1 * n1 * n1,
-            p0 * q0 * g0 + p1 * q1 * g1,
-            p0 * q0 * n0 + p1 * q1 * n1,
-            q0 * q0 + q1 * q1,
-        ]
+        if const_expr(fused_ar2):
+            b0, b1 = AR.reduce_many(c, [("ar3", t, col, live)])[0]
+            b0, b1 = bf16_round(b0), bf16_round(b1)
+            fx.ptr_store(
+                fx.Vector.from_elements(
+                    [
+                        _pair(b0, b1),
+                        fx.Int32(0),
+                        x0.bitcast(fx.Int32),
+                        x1.bitcast(fx.Int32),
+                    ],
+                    fx.Int32,
+                ),
+                bcache + (p * THREADS + tid) * 4,
+            )
+            sums = [
+                b0 * b0 + b1 * b1,
+                pp0 * b0 * b0 + pp1 * b1 * b1,
+                p0 * b0 * q0 + p1 * b1 * q1,
+                q0 * q0 + q1 * q1,
+            ]
+        else:
+            (s0_v, s1_v), (g0, g1) = AR.reduce_many(
+                c, [("ar2", t, col, live), ("ar3", t, col, live)]
+            )
+            s0_v, s1_v = bf16_round(s0_v), bf16_round(s1_v)
+            g0, g1 = bf16_round(g0), bf16_round(g1)
+            fx.ptr_store(
+                fx.Vector.from_elements(
+                    [
+                        _pair(s0_v, s1_v),
+                        _pair(g0, g1),
+                        x0.bitcast(fx.Int32),
+                        x1.bitcast(fx.Int32),
+                    ],
+                    fx.Int32,
+                ),
+                bcache + (p * THREADS + tid) * 4,
+            )
+            n0, n1 = s0_v * ss0, s1_v * ss1
+            sums = [
+                s0_v * s0_v + s1_v * s1_v,
+                g0 * g0 + g1 * g1,
+                g0 * n0 + g1 * n1,
+                n0 * n0 + n1 * n1,
+                pp0 * g0 * g0 + pp1 * g1 * g1,
+                pp0 * g0 * n0 + pp1 * g1 * n1,
+                pp0 * n0 * n0 + pp1 * n1 * n1,
+                p0 * q0 * g0 + p1 * q1 * g1,
+                p0 * q0 * n0 + p1 * q1 * n1,
+                q0 * q0 + q1 * q1,
+            ]
         _put_stats(c, c["stat2"], j, t, live, sums)
     # CTA-parallel stat2 reduction: only CTAs 0..np_tot-1 poll stat2 (64x less MALL!)
     np_tot = -(-s // WAVES)
@@ -767,32 +794,52 @@ def stage_ffn_boundary_split(c):
     if bid < np_tot:
         tt_r = bid * WAVES + wave
         t_r = fx.min(tt_r, s - 1)
-        got = c["poll_masked"](
-            [(c["stat2"], (lane * s + t_r) * STAT_SLOTS + r0, 2) for r0 in range(0, 10, 2)]
-        )
-        st_v = [wave_sum(f32_of(got[v // 2][v % 2])) for v in range(10)]
-        r3_w = _rsq(c, st_v[0])
-        r4_w = _rsq(
-            c,
-            st_v[1] + fx.Float32(2.0) * r3_w * st_v[2] + r3_w * r3_w * st_v[3],
-        )
-        zz_w = (
-            r4_w
-            * r4_w
-            * (st_v[4] + fx.Float32(2.0) * r3_w * st_v[5] + r3_w * r3_w * st_v[6])
-            + fx.Float32(2.0) * r4_w * (st_v[7] + r3_w * st_v[8])
-            + st_v[9]
-        )
-        r5_w = _rsq(c, zz_w)
-        if (lane == 0) & (tt_r < s):
-            bo.buffer_store(
-                fx.Vector.from_elements(
-                    [r3_w, r4_w, r5_w, fx.Float32(0.0)], fx.Float32
-                ),
-                r_bg,
-                tt_r * 4,
-                cache_modifier=CM_DEV,
+        if const_expr(fused_ar2):
+            got = c["poll_masked"](
+                [(c["stat2"], (lane * s + t_r) * STAT_SLOTS + r0, 2) for r0 in range(0, 4, 2)]
             )
+            st_v = [wave_sum(f32_of(got[v // 2][v % 2])) for v in range(4)]
+            r4_w = _rsq(c, st_v[0])
+            r5_w = _rsq(
+                c,
+                r4_w * r4_w * st_v[1] + fx.Float32(2.0) * r4_w * st_v[2] + st_v[3],
+            )
+            if (lane == 0) & (tt_r < s):
+                bo.buffer_store(
+                    fx.Vector.from_elements(
+                        [r4_w, r5_w, fx.Float32(0.0), fx.Float32(0.0)], fx.Float32
+                    ),
+                    r_bg,
+                    tt_r * 4,
+                    cache_modifier=CM_DEV,
+                )
+        else:
+            got = c["poll_masked"](
+                [(c["stat2"], (lane * s + t_r) * STAT_SLOTS + r0, 2) for r0 in range(0, 10, 2)]
+            )
+            st_v = [wave_sum(f32_of(got[v // 2][v % 2])) for v in range(10)]
+            r3_w = _rsq(c, st_v[0])
+            r4_w = _rsq(
+                c,
+                st_v[1] + fx.Float32(2.0) * r3_w * st_v[2] + r3_w * r3_w * st_v[3],
+            )
+            zz_w = (
+                r4_w
+                * r4_w
+                * (st_v[4] + fx.Float32(2.0) * r3_w * st_v[5] + r3_w * r3_w * st_v[6])
+                + fx.Float32(2.0) * r4_w * (st_v[7] + r3_w * st_v[8])
+                + st_v[9]
+            )
+            r5_w = _rsq(c, zz_w)
+            if (lane == 0) & (tt_r < s):
+                bo.buffer_store(
+                    fx.Vector.from_elements(
+                        [r3_w, r4_w, r5_w, fx.Float32(0.0)], fx.Float32
+                    ),
+                    r_bg,
+                    tt_r * 4,
+                    cache_modifier=CM_DEV,
+                )
         wait_vmem()
         gpu.barrier()
         if tid == 0:
@@ -802,32 +849,46 @@ def stage_ffn_boundary_split(c):
     gpu.barrier()
     # Broadcast `bstat_g` (s * 4 f32 <= 1792 B) once into LDS `stats` -> 0 MALL stalls in Pass 2!
     if tid < s:
-        _rv2 = fx.Vector(
-            bo.buffer_load(
-                r_bg, tid * 4, vec_width=4, dtype=T.f32, cache_modifier=CM_DEV
+        if const_expr(fused_ar2):
+            _rv2 = fx.Vector(
+                bo.buffer_load(
+                    r_bg, tid * 4, vec_width=2, dtype=T.f32, cache_modifier=CM_DEV
+                )
             )
-        )
-        fx.ptr_store(_rv2, c["stats"] + tid * 4)
+            fx.ptr_store(_rv2[0], c["stats"] + tid * 4)
+            fx.ptr_store(_rv2[1], c["stats"] + (tid * 4 + 1))
+        else:
+            _rv2 = fx.Vector(
+                bo.buffer_load(
+                    r_bg, tid * 4, vec_width=4, dtype=T.f32, cache_modifier=CM_DEV
+                )
+            )
+            fx.ptr_store(_rv2, c["stats"] + tid * 4)
     lds_barrier()
     nw0, nw1 = _f2(a["next_w"], col)
     for p in range_constexpr(np_max):
         tt = t_start + wave + WAVES * p
         t = fx.min(tt, s - 1)
         live = tt < t_end
-        r3 = fx.ptr_load(c["stats"] + t * 4)
-        r4 = fx.ptr_load(c["stats"] + (t * 4 + 1))
-        r5 = fx.ptr_load(c["stats"] + (t * 4 + 2))
         cv = fx.Vector(
             fx.ptr_load(
                 bcache + (p * THREADS + tid) * 4,
                 result_type=fx.Vector.make_type(4, fx.Int32),
             )
         )
-        s0_v, s1_v = bf2_f32(cv[0])
-        g0, g1 = bf2_f32(cv[1])
         x0, x1 = cv[2].bitcast(fx.Float32), cv[3].bitcast(fx.Float32)
-        b0 = bf16_round(g0 + bf16_round(s0_v * r3 * ss0))
-        b1 = bf16_round(g1 + bf16_round(s1_v * r3 * ss1))
+        if const_expr(fused_ar2):
+            r4 = fx.ptr_load(c["stats"] + t * 4)
+            r5 = fx.ptr_load(c["stats"] + (t * 4 + 1))
+            b0, b1 = bf2_f32(cv[0])
+        else:
+            r3 = fx.ptr_load(c["stats"] + t * 4)
+            r4 = fx.ptr_load(c["stats"] + (t * 4 + 1))
+            r5 = fx.ptr_load(c["stats"] + (t * 4 + 2))
+            s0_v, s1_v = bf2_f32(cv[0])
+            g0, g1 = bf2_f32(cv[1])
+            b0 = bf16_round(g0 + bf16_round(s0_v * r3 * ss0))
+            b1 = bf16_round(g1 + bf16_round(s1_v * r3 * ss1))
         z0 = bc0 * (b0 * r4 * pw0) + rc0 * x0
         z1 = bc1 * (b1 * r4 * pw1) + rc1 * x1
         if live:

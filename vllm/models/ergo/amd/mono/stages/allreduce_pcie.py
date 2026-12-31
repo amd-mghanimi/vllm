@@ -41,28 +41,50 @@ from vllm.models.ergo.amd.mono.common.ops import (
     wait_vmem,
 )
 from vllm.models.ergo.amd.mono.common.sync import _spin
-from vllm.models.ergo.amd.mono.ops import ld_ptr64, traced
+from vllm.models.ergo.amd.mono.ops import (
+    atomic_add,
+    bf16_round,
+    butterfly,
+    drain_stores,
+    hw_rsq,
+    ld_ptr64,
+    lds_barrier,
+    read_xcd_id,
+    traced,
+    wave_sum,
+)
 
 H = L.HIDDEN
 WORLD_SIZE = 8
 NUM_SLOTS = 4
-MAX_AR_CTAS = 16
+MAX_AR_CTAS = 32
 HCA_MAX_ROWS = 2
 FLAG_STRIDE_I32 = 16  # 64 B cache line per CTA
 FLAGS_BASE = guard.FLAG_BYTES
+# Per-(slot, stage, xcd_slot) atomic arrival counters (64 B cache-line padded)
+XCD_CTR_WORDS = NUM_SLOTS * 3 * 8 * 16
 
 
-def ar_ctas(rows: int, cap: int = MAX_AR_CTAS) -> int:
-    """CTAs executing the PCIe collective:
-    - rows < 16: 4 (1/XCD)
-    - 16 <= rows <= 64: 8 (2/XCD, keeps `iters <= 4` & cuts `buffer_wbl2` 2x!)
-    - rows > 64: min(16, cap) (4/XCD for AR1/AR3 -> `iters <= 4, keep_out=True`;
-      AR2 passes cap=8 so 120 CTAs run `ug`!)."""
+def _active_xcds(xcd_mask: int) -> tuple[int, ...]:
+    mask = xcd_mask & 15
+    assert mask != 0, f"empty pcie_ar_xcd_mask: {xcd_mask}"
+    return tuple(x for x in range(4) if (mask >> x) & 1)
+
+
+def ar_ctas(rows: int, cap: int = MAX_AR_CTAS, xcd_mask: int = 15) -> int:
+    """CTAs executing the PCIe collective, rounded down to a multiple of active XCDs:
+    - rows < 16: up to 4
+    - rows == 16: up to 8
+    - rows > 16: up to min(MAX_AR_CTAS, cap) (AR2 passes cap=8 so ~120 CTAs run `ug`!)."""
+    n_xcds = len(_active_xcds(xcd_mask))
     if rows < 16:
-        return min(4, cap)
-    if rows <= 64:
-        return min(8, cap)
-    return min(16, cap)
+        raw = min(4, cap)
+    elif rows <= 16:
+        raw = min(8, cap)
+    else:
+        raw = min(MAX_AR_CTAS, cap)
+    n_per = max(1, min(16, raw // n_xcds))
+    return n_per * n_xcds
 
 
 def slot_bytes(max_ar_rows: int) -> int:
@@ -81,7 +103,7 @@ def payload_buffer_bytes(max_tokens: int = L.MAX_TOKENS) -> int:
 
 
 def flag_buffer_bytes() -> int:
-    """Total uncached IPC bytes per rank: guard flags + 4 slots x 3 stages x 16 CTAs x 64B."""
+    """Total uncached IPC bytes per rank: guard flags + 4 slots x 3 stages x 32 CTAs x 64B."""
     return FLAGS_BASE + NUM_SLOTS * 3 * MAX_AR_CTAS * FLAG_STRIDE_I32 * 4
 
 
@@ -193,9 +215,88 @@ def ag_addr(c, seq, rows):
 @traced
 def wait_done(c, done_name, rows):
     """Boundary CTAs wait for all `ar_ctas(rows)` AR workers to finish."""
-    n_ar = ar_ctas(rows, c.get("pcie_ar_cap", MAX_AR_CTAS))
+    n_ar = ar_ctas(
+        rows,
+        c.get("pcie_ar_cap", MAX_AR_CTAS),
+        c.get("pcie_ar_xcd_mask", 15),
+    )
     if c["tid"] < n_ar:
         c["poll"]([(c[done_name], c["tid"], 1)])
+    gpu.barrier()
+
+
+@traced
+def _stage_sync(
+    c,
+    slot,
+    stage,
+    wb,
+    xcd_slot,
+    n_per_xcd,
+    tag,
+    my_flg,
+    rot_flg=None,
+    local=None,
+    rot_dst=None,
+    partner_flg=None,
+):
+    """Drain stores, release each active XCD's L2 once (`fence_system_release`),
+    and synchronize peer arrival flags."""
+    xcd_rel = c.get("pcie_ar_xcd_release", True)
+    drain_stores()
+    gpu.barrier()
+    if const_expr(xcd_rel and n_per_xcd > 1):
+        f_base = ((slot * 3 + stage) * MAX_AR_CTAS + xcd_slot) * FLAG_STRIDE_I32
+        if c["tid"] == 0:
+            ctr_idx = ((slot * 3 + stage) * 8 + xcd_slot) * 16
+            ctr_addr = c["ar_xcd_ctr"] + fx.Int64(ctr_idx * 4)
+            d = atomic_add(ctr_addr, 1) + 1
+            if d == n_per_xcd:
+                bo.buffer_store(
+                    fx.Int32(0),
+                    rsrc(c["ar_xcd_ctr"]),
+                    ctr_idx,
+                    cache_modifier=CM_DEV,
+                )
+                comm_ops.fence_system_release()
+                if const_expr(partner_flg is not None):
+                    comm_ops.store_i32_global_system_monotonic(
+                        partner_flg + fx.Int64(f_base) * 4, tag
+                    )
+                else:
+                    for s_idx in range_constexpr(3):
+                        comm_ops.store_i32_global_system_monotonic(
+                            rot_flg[s_idx] + fx.Int64(f_base + local) * 4, tag
+                        )
+            if const_expr(partner_flg is not None):
+                _wait_flag(my_flg + fx.Int64(f_base) * 4, tag)
+            else:
+                _wait_flags3(
+                    my_flg + fx.Int64(f_base + rot_dst[0]) * 4,
+                    my_flg + fx.Int64(f_base + rot_dst[1]) * 4,
+                    my_flg + fx.Int64(f_base + rot_dst[2]) * 4,
+                    tag,
+                )
+    else:
+        f_base = ((slot * 3 + stage) * MAX_AR_CTAS + wb) * FLAG_STRIDE_I32
+        if c["tid"] == 0:
+            comm_ops.fence_system_release()
+            if const_expr(partner_flg is not None):
+                comm_ops.store_i32_global_system_monotonic(
+                    partner_flg + fx.Int64(f_base) * 4, tag
+                )
+                _wait_flag(my_flg + fx.Int64(f_base) * 4, tag)
+            else:
+                for s_idx in range_constexpr(3):
+                    comm_ops.store_i32_global_system_monotonic(
+                        rot_flg[s_idx] + fx.Int64(f_base + local) * 4, tag
+                    )
+                _wait_flags3(
+                    my_flg + fx.Int64(f_base + rot_dst[0]) * 4,
+                    my_flg + fx.Int64(f_base + rot_dst[1]) * 4,
+                    my_flg + fx.Int64(f_base + rot_dst[2]) * 4,
+                    tag,
+                )
     gpu.barrier()
 
 
@@ -212,10 +313,15 @@ def _ar_prof(c, prof_base, off):
 
 
 @traced
-def _run_hca2(c, x_in, out, rows, seq, wbid, prof_base=None, cap=None):
+def _run_hca2(
+    c, x_in, out, rows, seq, wbid, xcd_slot, n_per_xcd, prof_base=None, cap=None
+):
     """2-lap HCA on worker CTAs `wbid in 0 .. ar_ctas(rows) - 1` (`rows <= 2`)."""
     tid, bid = c["tid"], wbid
-    n_ar = ar_ctas(rows, c.get("pcie_ar_cap", MAX_AR_CTAS) if cap is None else cap)
+    xcd_mask = c.get("pcie_ar_xcd_mask", 15)
+    n_ar = ar_ctas(
+        rows, c.get("pcie_ar_cap", MAX_AR_CTAS) if cap is None else cap, xcd_mask
+    )
     tp = c["tp"]
     peers = c["peers_tab"]
     slot_stride = c["pcie_slot_bytes"]
@@ -279,24 +385,20 @@ def _run_hca2(c, x_in, out, rows, seq, wbid, prof_base=None, cap=None):
             if v < end_v:
                 bo.buffer_store(self_vecs[i], peer_rsrc, v * 4, cache_modifier=0)
 
-    rocdl.s_waitcnt(vmcnt=0)
-    gpu.barrier()
-
-    # --- Lap 1 Sync (1 system release + uncached flags + guarded wait) ---
-    f0_base = ((slot * 3 + 0) * MAX_AR_CTAS + bid) * FLAG_STRIDE_I32
-    if tid == 0:
-        comm_ops.fence_system_release()
-        for s_idx in range_constexpr(3):
-            comm_ops.store_i32_global_system_monotonic(
-                rot_flg[s_idx] + fx.Int64(f0_base + local) * 4, tag
-            )
-        _wait_flags3(
-            my_flg + fx.Int64(f0_base + rot_dst[0]) * 4,
-            my_flg + fx.Int64(f0_base + rot_dst[1]) * 4,
-            my_flg + fx.Int64(f0_base + rot_dst[2]) * 4,
-            tag,
-        )
-    gpu.barrier()
+    # --- Lap 1 Sync (1 system release per active XCD + uncached flags + guarded wait) ---
+    _stage_sync(
+        c,
+        slot,
+        0,
+        bid,
+        xcd_slot,
+        n_per_xcd,
+        tag,
+        my_flg,
+        rot_flg=rot_flg,
+        local=local,
+        rot_dst=rot_dst,
+    )
     _ar_prof(c, prof_base, 1)
 
     # --- Lap 1 Reduce (deterministic 0,1,2,3) + Lap 2 Push (FP32 or BF16) ---
@@ -352,18 +454,18 @@ def _run_hca2(c, x_in, out, rows, seq, wbid, prof_base=None, cap=None):
                     v_hi, partner_lap2_rsrc, (v * 2 + 1) * 4, cache_modifier=0
                 )
 
-    rocdl.s_waitcnt(vmcnt=0)
-    gpu.barrier()
-
     # --- Lap 2 Sync (cross-socket partner r ^ 4) ---
-    f1_base = ((slot * 3 + 1) * MAX_AR_CTAS + bid) * FLAG_STRIDE_I32
-    if tid == 0:
-        comm_ops.fence_system_release()
-        comm_ops.store_i32_global_system_monotonic(
-            partner_flg + fx.Int64(f1_base) * 4, tag
-        )
-        _wait_flag(my_flg + fx.Int64(f1_base) * 4, tag)
-    gpu.barrier()
+    _stage_sync(
+        c,
+        slot,
+        1,
+        bid,
+        xcd_slot,
+        n_per_xcd,
+        tag,
+        my_flg,
+        partner_flg=partner_flg,
+    )
     _ar_prof(c, prof_base, 2)
 
     # --- Lap 2 Reduce (deterministic sock0 + sock1) -> local out (`CM_DEV`) ---
@@ -422,12 +524,33 @@ def _run_hca2(c, x_in, out, rows, seq, wbid, prof_base=None, cap=None):
 
 
 @traced
-def _run_3stage(c, x_in, out, rows, seq, wbid, prof_base=None, zero_copy=True, cap=None):
+def _run_3stage(
+    c,
+    x_in,
+    out,
+    rows,
+    seq,
+    wbid,
+    xcd_slot,
+    n_per_xcd,
+    prof_base=None,
+    zero_copy=True,
+    cap=None,
+    rs_only_ssq=False,
+    fuse_shared=False,
+):
     """3-stage RS4 -> AR2(r ^ 4, FP32) -> AG4 on worker CTAs `wbid in 0 .. ar_ctas(rows) - 1`.
     When `zero_copy=True`, writes own shard directly into `my_pay[ag_off + local*q_bytes]`
-    and omits the Stage 3 Local Gather copy (boundary CTAs read `my_pay[ag_off]` with `CM_SYS`)."""
+    and omits the Stage 3 Local Gather copy (boundary CTAs read `my_pay[ag_off]` with `CM_SYS`).
+    When `rs_only_ssq=True`, stores the reduced owned quarter into `out` (`CM_DEV`),
+    writes per-wave squared sums into `c['ar2_ssq_w']`, and skips AG4 completely.
+    When `fuse_shared=True`, computes `r3` in LDS from `c['ar2_ssq_w']` and folds
+    `bf16(shared * r3 * shared_scale)` into `routed` in-register right before AG4."""
     tid, bid = c["tid"], wbid
-    n_ar = ar_ctas(rows, c.get("pcie_ar_cap", MAX_AR_CTAS) if cap is None else cap)
+    xcd_mask = c.get("pcie_ar_xcd_mask", 15)
+    n_ar = ar_ctas(
+        rows, c.get("pcie_ar_cap", MAX_AR_CTAS) if cap is None else cap, xcd_mask
+    )
     tp = c["tp"]
     peers = c["peers_tab"]
     slot_stride = c["pcie_slot_bytes"]
@@ -463,7 +586,8 @@ def _run_3stage(c, x_in, out, rows, seq, wbid, prof_base=None, zero_copy=True, c
     ar2_self_off = 6 * q_bytes
     ag_off = 8 * q_bytes
 
-    cta_vecs = -(-((q_vecs + n_ar - 1) // n_ar) // 8) * 8
+    cta_align = 64 if rs_only_ssq else 8
+    cta_vecs = -(-((q_vecs + n_ar - 1) // n_ar) // cta_align) * cta_align
     iters = max(1, (cta_vecs + THREADS - 1) // THREADS)
     keep_regs = iters <= 2
     use_ar_lds = (not keep_regs) and (c.get("ar_lds_words", 0) >= iters * THREADS * 8)
@@ -510,24 +634,20 @@ def _run_3stage(c, x_in, out, rows, seq, wbid, prof_base=None, zero_copy=True, c
                     )
                     bo.buffer_store(xv, peer_rs_rsrc, idx * 4, cache_modifier=0)
 
-    rocdl.s_waitcnt(vmcnt=0)
-    gpu.barrier()
-
     # --- Stage 1 (RS4) Sync ---
-    f0_base = ((slot * 3 + 0) * MAX_AR_CTAS + bid) * FLAG_STRIDE_I32
-    if tid == 0:
-        comm_ops.fence_system_release()
-        for s_idx in range_constexpr(3):
-            comm_ops.store_i32_global_system_monotonic(
-                rot_flg[s_idx] + fx.Int64(f0_base + local) * 4, tag
-            )
-        _wait_flags3(
-            my_flg + fx.Int64(f0_base + rot_dst[0]) * 4,
-            my_flg + fx.Int64(f0_base + rot_dst[1]) * 4,
-            my_flg + fx.Int64(f0_base + rot_dst[2]) * 4,
-            tag,
-        )
-    gpu.barrier()
+    _stage_sync(
+        c,
+        slot,
+        0,
+        bid,
+        xcd_slot,
+        n_per_xcd,
+        tag,
+        my_flg,
+        rot_flg=rot_flg,
+        local=local,
+        rot_dst=rot_dst,
+    )
     _ar_prof(c, prof_base, 1)
 
     # --- Stage 1 Reduce (deterministic 0,1,2,3) + Stage 2 (AR2) Push ---
@@ -618,31 +738,56 @@ def _run_3stage(c, x_in, out, rows, seq, wbid, prof_base=None, zero_copy=True, c
                         v_hi, my_self_ar2_rsrc, (idx * 2 + 1) * 4, cache_modifier=0
                     )
 
-    rocdl.s_waitcnt(vmcnt=0)
-    gpu.barrier()
-
     # --- Stage 2 (AR2) Sync ---
-    f1_base = ((slot * 3 + 1) * MAX_AR_CTAS + bid) * FLAG_STRIDE_I32
-    if tid == 0:
-        comm_ops.fence_system_release()
-        comm_ops.store_i32_global_system_monotonic(
-            partner_flg + fx.Int64(f1_base) * 4, tag
-        )
-        _wait_flag(my_flg + fx.Int64(f1_base) * 4, tag)
-    gpu.barrier()
+    _stage_sync(
+        c,
+        slot,
+        1,
+        bid,
+        xcd_slot,
+        n_per_xcd,
+        tag,
+        my_flg,
+        partner_flg=partner_flg,
+    )
     _ar_prof(c, prof_base, 2)
 
     # --- Stage 2 Reduce (sock0 + sock1) -> own shard (+ keep_out in regs or ar_lds) ---
     my_ar2_rsrc = rsrc(uniform64(my_pay + fx.Int64(ar2_off)))
     my_ag_slot_off = fx.Int64(ag_off) + fx.Int64(local) * fx.Int64(q_bytes)
-    if const_expr(zero_copy):
+    if const_expr(rs_only_ssq):
+        own_out_rsrc = rsrc(uniform64(out))
+        own_out_cm = CM_DEV
+        ssq_w_rsrc = rsrc(c["ar2_ssq_w"])
+    elif const_expr(zero_copy):
         own_out_rsrc = rsrc(uniform64(my_pay + my_ag_slot_off))
         own_out_cm = 0
     else:
         own_out_rsrc = rsrc(uniform64(out + fx.Int64(local) * fx.Int64(q_bytes)))
         own_out_cm = CM_DEV
+    if const_expr(fuse_shared):
+        # Compute r3[t_local] for this rank's rows//4 owned tokens from AR2's 16 wave ssq partials
+        n_tok_q = rows // 4
+        n_sq = n_tok_q * 16
+        ti_c = fx.min(tid, fx.Int32(n_sq - 1))
+        w_sq = fx.Float32(
+            bo.buffer_load(
+                rsrc(c["ar2_ssq_w"]),
+                ti_c,
+                vec_width=1,
+                dtype=T.f32,
+                cache_modifier=CM_DEV,
+            )
+        )
+        tot_sq = butterfly(w_sq, (8, 4, 2, 1))
+        r3_v = hw_rsq(tot_sq * fx.Float32(1.0 / H) + fx.Float32(c["eps"]))
+        if (tid < n_sq) & ((tid & 15) == 0):
+            fx.ptr_store(r3_v, c["red"] + (tid >> 4))
+        lds_barrier()
+        sh_slice_rsrc = rsrc(c["ar23_out"])
+        ss_rsrc = rsrc(c["args"]["shared_scale"])
     is_sock0 = sock == 0
-    keep_out = iters <= 4
+    keep_out = (not rs_only_ssq) and (iters <= 4)
     saved_out = []
 
     # Issue remote AR2 CM_SYS loads in 2-iter batches (overlaps HBM latency with <=16 VGPRs!)
@@ -767,17 +912,65 @@ def _run_3stage(c, x_in, out, rows, seq, wbid, prof_base=None, zero_copy=True, c
                     for j in range(4)
                 ]
             out_vec = _pack_bf16x8(tot)
-            if const_expr(keep_out):
-                saved_out.append(out_vec)
-            elif const_expr(use_ar_lds):
-                fx.ptr_store(
-                    out_vec.bitcast(fx.Float32),
-                    c["ar_lds"] + (i * THREADS + tid) * 8,
+            if const_expr(fuse_shared):
+                g_bf = _unpack_bf16x8(out_vec)
+                sv_vec = fx.Vector(
+                    bo.buffer_load(
+                        sh_slice_rsrc,
+                        idx_c * 4,
+                        vec_width=4,
+                        dtype=T.i32,
+                        cache_modifier=CM_DEV,
+                    )
                 )
-            if in_b:
-                bo.buffer_store(
-                    out_vec, own_out_rsrc, idx * 4, cache_modifier=own_out_cm
+                sv = _unpack_bf16x8(sv_vec)
+                r3 = fx.ptr_load(c["red"] + (idx_c >> 10))
+                col8 = (idx_c & 1023) * 8
+                ss_lo = fx.Vector(
+                    bo.buffer_load(
+                        ss_rsrc, col8, vec_width=4, dtype=T.f32, cache_modifier=0
+                    )
                 )
+                ss_hi = fx.Vector(
+                    bo.buffer_load(
+                        ss_rsrc, col8 + 4, vec_width=4, dtype=T.f32, cache_modifier=0
+                    )
+                )
+                sh_f = [
+                    bf16_round(sv[j] * r3 * ss_lo[j]) for j in range(4)
+                ] + [
+                    bf16_round(sv[4 + j] * r3 * ss_hi[j]) for j in range(4)
+                ]
+                out_vec = _pack_bf16x8([g_bf[j] + sh_f[j] for j in range(8)])
+            if const_expr(rs_only_ssq):
+                if in_b:
+                    bo.buffer_store(
+                        out_vec, own_out_rsrc, idx * 4, cache_modifier=own_out_cm
+                    )
+                bf_s = _unpack_bf16x8(out_vec)
+                sq = bf_s[0] * bf_s[0]
+                for j in range_constexpr(1, 8):
+                    sq = sq + bf_s[j] * bf_s[j]
+                w_sq = wave_sum(sq)
+                if in_b & (c["lane"] == 0):
+                    bo.buffer_store(
+                        w_sq, ssq_w_rsrc, idx >> 6, cache_modifier=CM_DEV
+                    )
+            else:
+                if const_expr(keep_out):
+                    saved_out.append(out_vec)
+                elif const_expr(use_ar_lds):
+                    fx.ptr_store(
+                        out_vec.bitcast(fx.Float32),
+                        c["ar_lds"] + (i * THREADS + tid) * 8,
+                    )
+                if in_b:
+                    bo.buffer_store(
+                        out_vec, own_out_rsrc, idx * 4, cache_modifier=own_out_cm
+                    )
+
+    if const_expr(rs_only_ssq):
+        return
 
     # --- Stage 3 (AG4) Push: 1-peer-at-a-time contiguous bursts (zero BAR thrash,
     # zero `own_out_rsrc` reloads via `saved_out` or `ar_lds`!) ---
@@ -807,24 +1000,20 @@ def _run_3stage(c, x_in, out, rows, seq, wbid, prof_base=None, zero_copy=True, c
                     )
                 bo.buffer_store(ov, peer_ag_rsrc, idx * 4, cache_modifier=0)
 
-    rocdl.s_waitcnt(vmcnt=0)
-    gpu.barrier()
-
     # --- Stage 3 (AG4) Sync ---
-    f2_base = ((slot * 3 + 2) * MAX_AR_CTAS + bid) * FLAG_STRIDE_I32
-    if tid == 0:
-        comm_ops.fence_system_release()
-        for s_idx in range_constexpr(3):
-            comm_ops.store_i32_global_system_monotonic(
-                rot_flg[s_idx] + fx.Int64(f2_base + local) * 4, tag
-            )
-        _wait_flags3(
-            my_flg + fx.Int64(f2_base + rot_dst[0]) * 4,
-            my_flg + fx.Int64(f2_base + rot_dst[1]) * 4,
-            my_flg + fx.Int64(f2_base + rot_dst[2]) * 4,
-            tag,
-        )
-    gpu.barrier()
+    _stage_sync(
+        c,
+        slot,
+        2,
+        bid,
+        xcd_slot,
+        n_per_xcd,
+        tag,
+        my_flg,
+        rot_flg=rot_flg,
+        local=local,
+        rot_dst=rot_dst,
+    )
     if const_expr(prof_base == 16):
         _ar_prof(c, prof_base, 3)
     if const_expr(prof_base == 2):
@@ -868,19 +1057,56 @@ def run_addr(
     prof_base=None,
     zero_copy=True,
     ar_cap=None,
+    rs_only_ssq=False,
+    fuse_shared=False,
 ):
-    """Execute the 2-socket PCIe collective on worker CTAs `wbid in 0 .. ar_ctas(rows) - 1`."""
+    """Execute the 2-socket PCIe collective on worker CTAs `wb in 0 .. ar_ctas(rows) - 1`."""
     cap = c.get("pcie_ar_cap", MAX_AR_CTAS) if ar_cap is None else ar_cap
-    n_ar = ar_ctas(rows, cap)
-    wb = c["bid"] if wbid is None else wbid
+    xcd_mask = c.get("pcie_ar_xcd_mask", 15)
+    active_xcds = _active_xcds(xcd_mask)
+    n_xcds = len(active_xcds)
+    n_ar = ar_ctas(rows, cap, xcd_mask)
+    n_per_xcd = n_ar // n_xcds
+    raw_b = uniform(c["bid"] if wbid is None else wbid)
     n_prod = c["blocks"] if n_producers is None else n_producers
-    if wb < n_ar:
+    if const_expr(xcd_mask == 15 and not c.get("pcie_ar_xcd_release", True)):
+        active = raw_b < n_ar
+        wb = raw_b
+        xcd_slot = raw_b % 4
+    elif const_expr(xcd_mask == 15):
+        # All 4 XCDs active: round-robin CTAs `0 .. n_ar-1` have `raw_b % 4` on the
+        # same physical XCD (1 `buffer_wbl2` per XCD, zero cross-rank XCC_ID dependency).
+        active = raw_b < n_ar
+        wb = raw_b
+        xcd_slot = raw_b % 4
+    else:
+        # Pin AR workers exclusively to physical XCDs selected by `xcd_mask` via HW_REG_XCC_ID.
+        xcd = uniform(read_xcd_id() & 3)
+        xcd_slot = fx.Int32(-1)
+        for si, ax in enumerate(active_xcds):
+            xcd_slot = (xcd == ax).select(fx.Int32(si), xcd_slot)
+        xcd_slot = uniform(xcd_slot)
+        k = uniform(raw_b // 4)
+        active = (xcd_slot >= 0) & (k < n_per_xcd)
+        wb = uniform(xcd_slot * n_per_xcd + k)
+    if active:
         if c["tid"] < n_prod:
             c["poll"]([(c[rdy_name], c["tid"], 1)])
         gpu.barrier()
         _ar_prof(c, prof_base, 0)
         if const_expr(rows <= HCA_MAX_ROWS):
-            _run_hca2(c, in_addr, out_addr, rows, seq, wb, prof_base=prof_base, cap=cap)
+            _run_hca2(
+                c,
+                in_addr,
+                out_addr,
+                rows,
+                seq,
+                wb,
+                xcd_slot,
+                n_per_xcd,
+                prof_base=prof_base,
+                cap=cap,
+            )
         else:
             _run_3stage(
                 c,
@@ -889,9 +1115,13 @@ def run_addr(
                 rows,
                 seq,
                 wb,
+                xcd_slot,
+                n_per_xcd,
                 prof_base=prof_base,
                 zero_copy=zero_copy,
                 cap=cap,
+                rs_only_ssq=rs_only_ssq,
+                fuse_shared=fuse_shared,
             )
         wait_vmem()
         gpu.barrier()

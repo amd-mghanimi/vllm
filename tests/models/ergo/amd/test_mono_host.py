@@ -598,6 +598,92 @@ def test_pcie_ar_dual_region_peer_and_scratch_layout(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "kwargs, expected",
+    [
+        # Activates strictly for 128-CU TP8 PCIe AR at s > 16 and s % 4 == 0
+        (dict(tokens=20, tp=8, blocks=128, pcie_ar=True), True),
+        (dict(tokens=28, tp=8, blocks=128, pcie_ar=True), True),
+        (dict(tokens=36, tp=8, blocks=128, pcie_ar=True), True),
+        (dict(tokens=56, tp=8, blocks=128, pcie_ar=True), True),
+        (dict(tokens=72, tp=8, blocks=128, pcie_ar=True), True),
+        (dict(tokens=112, tp=8, blocks=128, pcie_ar=True), True),
+        # Leaves s <= 16 untouched
+        (dict(tokens=1, tp=8, blocks=128, pcie_ar=True), False),
+        (dict(tokens=4, tp=8, blocks=128, pcie_ar=True), False),
+        (dict(tokens=7, tp=8, blocks=128, pcie_ar=True), False),
+        (dict(tokens=16, tp=8, blocks=128, pcie_ar=True), False),
+        # Leaves non-multiple-of-4 high-batch widths untouched
+        (dict(tokens=17, tp=8, blocks=128, pcie_ar=True), False),
+        (dict(tokens=21, tp=8, blocks=128, pcie_ar=True), False),
+        (dict(tokens=30, tp=8, blocks=128, pcie_ar=True), False),
+        # Leaves 256-CU xGMI, non-PCIe, TP4, TPX, and explicit opt-out untouched
+        (dict(tokens=28, tp=8, blocks=256, pcie_ar=False), False),
+        (dict(tokens=28, tp=8, blocks=256, pcie_ar=True), False),
+        (dict(tokens=7, tp=8, blocks=256, pcie_ar=False), False),
+        (dict(tokens=28, tp=8, blocks=128, pcie_ar=False), False),
+        (dict(tokens=28, tp=4, blocks=128, pcie_ar=True), False),
+        (dict(tokens=28, tp=8, blocks=128, pcie_ar=True, tpx=True), False),
+        (
+            dict(
+                tokens=28, tp=8, blocks=128, pcie_ar=True, pcie_ar_fused_ar2=False
+            ),
+            False,
+        ),
+    ],
+)
+def test_fused_ar2_gating(kwargs, expected):
+    """Early-RS-only AR2 + pre-AG4 shared-norm fusion activates strictly for
+    128-CU TP8 PCIe AR at s > 16 with s % 4 == 0."""
+    pytest.importorskip("flydsl")
+    from vllm.models.ergo.amd.mono.layer import LayerBuild, use_fused_ar2
+
+    assert use_fused_ar2(LayerBuild(**kwargs)) is expected
+
+
+def test_pcie_ar_32cta_and_xcd_layout_bounds():
+    """MAX_AR_CTAS == 32 scratch/peer layout stays strictly within PeerBuffer
+    bounds while preserving XGMI_S_MAX == 32 (52.0 MiB/GPU) on 256-CU xGMI."""
+    pytest.importorskip("flydsl")
+    from vllm.models.ergo.amd.mono.common import guard
+    from vllm.models.ergo.amd.mono.layer import (
+        S_MAX,
+        XGMI_S_MAX,
+        peer_buffer_bytes,
+        scratch_layout,
+    )
+    from vllm.models.ergo.amd.mono.stages import allreduce_pcie as AR_PCIE
+
+    assert AR_PCIE.MAX_AR_CTAS == 32
+    assert AR_PCIE.ar_ctas(1, 32, 15) == 4
+    assert AR_PCIE.ar_ctas(7, 32, 15) == 4
+    assert AR_PCIE.ar_ctas(16, 32, 15) == 8
+    assert AR_PCIE.ar_ctas(28, 32, 0b0101) == 32
+    assert AR_PCIE.ar_ctas(112, 32, 0b0101) == 32
+    assert AR_PCIE.ar_ctas(112, 8, 0b0101) == 8
+
+    # Worst-case flag offset (slot=3, stage=2, cta=31, local=3) fits in PeerBuffer
+    flag_bytes = peer_buffer_bytes(8, 128, pcie_ar=True)
+    max_flag_i32 = (
+        ((AR_PCIE.NUM_SLOTS - 1) * 3 + 2) * AR_PCIE.MAX_AR_CTAS
+        + (AR_PCIE.MAX_AR_CTAS - 1)
+    ) * AR_PCIE.FLAG_STRIDE_I32 + 3
+    assert guard.FLAG_BYTES + (max_flag_i32 + 1) * 4 <= flag_bytes
+
+    # Worst-case XCD arrival counter and AR2 wave-ssq offsets fit in scratch
+    lay = scratch_layout(S_MAX, 8, 128, pcie_ar=True)
+    max_ctr_idx = (((AR_PCIE.NUM_SLOTS - 1) * 3 + 2) * 8 + 3) * 16
+    assert (max_ctr_idx + 1) * 4 <= lay["ar_xcd_ctr"][1]
+    assert S_MAX * 4 * 4 <= lay["ar2_ssq_w"][1]
+    for done_name in ("ar1_done", "ar2_done", "ar23_done"):
+        assert lay[done_name][1] >= AR_PCIE.MAX_AR_CTAS * 8
+
+    # 256-CU xGMI HBM footprint remains untouched at XGMI_S_MAX = 32 (52.0 MiB/GPU)
+    assert XGMI_S_MAX == 32
+    xgmi_bytes = peer_buffer_bytes(8, 256, pcie_ar=False)
+    assert 50 * 1024 * 1024 <= xgmi_bytes < 60 * 1024 * 1024, xgmi_bytes
+
+
+@pytest.mark.parametrize(
     "over, what",
     [
         ({"tokens": 0}, "rows"),
