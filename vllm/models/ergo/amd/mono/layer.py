@@ -79,6 +79,7 @@ FLAGS_OFF = 0  # the guard's peer flags, the peer buffer's first bytes
 R0 = NRED  # the router's CTAs: 64 .. 127
 U0 = R0 + 64  # the shared up's CTAs: 128 .. 255
 LDS_BYTES = 160 * 1024  # a CTA's LDS
+PROF_SLOTS = 32
 
 _STREAM = fx.Stream(None)
 
@@ -102,8 +103,12 @@ class LayerBuild(msgspec.Struct, frozen=True):
     pcie_ar: bool = False
     # Cross-socket AR2 wire precision: False = exact FP32 (32B/8), True = BF16 (16B/8)
     pcie_ar2_bf16: bool = False
+    # Streaming cache modifier for MXFP4 expert weights (True = CM_NT, False = 0)
+    weight_nt: bool = True
     # Optional CTA-0 s_memrealtime stage timestamps into scratch["prof"]
     profile_stages: bool = False
+    # Max AR worker CTAs for AR1/AR3 (4 at S<16, 8 at S<=64, 16 at S>64); AR2 uses cap=8
+    pcie_ar_cap: int = 16
 
 
 ABI = (
@@ -181,13 +186,19 @@ def scratch_layout(
         ("ssqe", picks * blocks),
         ("rstd", picks),
         ("fpart", s * qr * F.PARTS),
+        ("route_rdy", 16),
+        ("bstat1_rdy", 16),
+        ("bstat2_rdy", 16),
     ]
     if pcie_ar:
         mb_items += [
             ("ar1_rdy", blocks),
             ("ar1_done", AR_PCIE.MAX_AR_CTAS),
+            ("ar2_rdy", NRED),
+            ("ar2_done", AR_PCIE.MAX_AR_CTAS),
             ("ar23_rdy", blocks),
             ("ar23_done", AR_PCIE.MAX_AR_CTAS),
+            ("ug_done", blocks),
         ]
     lay = pair_layout(mb_items)
     buf_items = [
@@ -198,7 +209,9 @@ def scratch_layout(
         ("hs", s * si * 2),
         ("inter", picks * L.INTER),
         ("inters", picks * E.INTERS_WORDS * 4),
-        ("prof", 16 * 8),
+        ("route_g", s * 2 * L.TOPK * 4),
+        ("bstat_g", s * 4 * 4),
+        ("prof", blocks * PROF_SLOTS * 8),
     ]
     if pcie_ar:
         buf_items += [
@@ -206,11 +219,13 @@ def scratch_layout(
             ("ar1_out", s * H * 2),
             ("ar23_in", 2 * s * H * 2),
             ("ar23_out", 2 * s * H * 2),
+            ("ug_ctr", 16 * 4),
         ]
     for name, nbytes in buf_items:
         lay |= pair_layout([(name, nbytes // 8)], 16, scratch_bytes(lay))
     # the ready flags, `common.copies` copies each
-    for name, pairs in (("xqf", NRED), ("hsf", up_groups), ("outf", NRED)):
+    b_flags = blocks if (pcie_ar and blocks == 128 and s > L.TILE_M) else NRED
+    for name, pairs in (("xqf", b_flags), ("hsf", up_groups), ("outf", b_flags)):
         nbytes = CP.COPIES * CP.stride(pairs * 8)
         lay |= pair_layout([(name, nbytes // 8)], 256, scratch_bytes(lay))
     return lay
@@ -218,10 +233,22 @@ def scratch_layout(
 
 MAILBOXES = (
     "stat1", "stat2", "rpart", "rlog", "spart", "ssqe", "rstd", "fpart",
+    "route_rdy", "bstat1_rdy", "bstat2_rdy",
 )  # fmt: skip
-PCIE_MAILBOXES = ("ar1_rdy", "ar1_done", "ar23_rdy", "ar23_done")
-BUFFERS = ("res1", "xbuf", "xq", "xqs", "hs", "inter", "inters", "prof")
-PCIE_BUFFERS = ("ar1_in", "ar1_out", "ar23_in", "ar23_out")
+PCIE_MAILBOXES = (
+    "ar1_rdy",
+    "ar1_done",
+    "ar2_rdy",
+    "ar2_done",
+    "ar23_rdy",
+    "ar23_done",
+    "ug_done",
+)
+BUFFERS = (
+    "res1", "xbuf", "xq", "xqs", "hs", "inter", "inters",
+    "route_g", "bstat_g", "prof",
+)  # fmt: skip
+PCIE_BUFFERS = ("ar1_in", "ar1_out", "ar23_in", "ar23_out", "ug_ctr")
 
 
 def scratch_bytes(layout: dict) -> int:
@@ -316,15 +343,30 @@ def _peers(peers, own, epoch, tp: int, blocks: int = BLOCKS):
 
 @traced
 def _prof_mark(c, enabled, idx):
-    """Record 100 MHz `s_memrealtime` timestamp on CTA 0 tid 0 when enabled."""
+    """Record 100 MHz `s_memrealtime` timestamp on every CTA's tid 0 when enabled."""
     if const_expr(enabled):
-        if (c["bid"] == 0) & (c["tid"] == 0):
+        if c["tid"] == 0:
             t = clock()
+            off = (c["bid"] * PROF_SLOTS + idx) * 2
             bo.buffer_store(
-                fx.Int32(t), rsrc(c["prof"]), 2 * idx, cache_modifier=CM_DEV
+                fx.Int32(t), rsrc(c["prof"]), off, cache_modifier=CM_DEV
             )
             bo.buffer_store(
-                fx.Int32(t >> 32), rsrc(c["prof"]), 2 * idx + 1, cache_modifier=CM_DEV
+                fx.Int32(t >> 32), rsrc(c["prof"]), off + 1, cache_modifier=CM_DEV
+            )
+
+
+@traced
+def _prof_val(c, enabled, idx, val):
+    """Record an int32 diagnostic value on every CTA's tid 0 when enabled."""
+    if const_expr(enabled):
+        if c["tid"] == 0:
+            off = (c["bid"] * PROF_SLOTS + idx) * 2
+            bo.buffer_store(
+                fx.Int32(val), rsrc(c["prof"]), off, cache_modifier=CM_DEV
+            )
+            bo.buffer_store(
+                fx.Int32(0), rsrc(c["prof"]), off + 1, cache_modifier=CM_DEV
             )
 
 
@@ -349,26 +391,51 @@ def build_layer(key: LayerBuild):
     sp = L.s_pad(s)
     scr = scratch_layout(s, tp, blocks, pcie_ar=pcie_ar)
 
+    tpx = key.tpx
+    if tpx:
+        L.need(s <= L.TPX_MAX_TOKENS, f"TPX takes <= {L.TPX_MAX_TOKENS} rows")
+    ug_synced = pcie_ar and (blocks == 128) and (not tpx)
+    early_ar2 = ug_synced and (s >= 7)
+    y_pick = (not tpx) and (s > L.TILE_M)
+    split_b = ug_synced and y_pick
+    b_max_passes = B.split_max_passes(s) if split_b else 1
+
     @fx.struct
     class OLds:
         xl: fx.Array[
             fx.Int32, s * (core_k + gemv.LDS_PAD) // 2 if s <= L.TILE_M else 1, 16
         ]
 
-    hg = F.head_groups(s, tp, blocks)
-    ra0, ra1 = F.rearm_bounds(tp, hg, blocks)
-    L.need(ra0 < ra1, "no CTA past the heads")
-    tpx = key.tpx
-    if tpx:
-        L.need(s <= L.TPX_MAX_TOKENS, f"TPX takes <= {L.TPX_MAX_TOKENS} rows")
+    @fx.struct
+    class BLds:
+        stats: fx.Array[fx.Float32, sp * B.STAT_SLOTS, 16]
+        bcache: fx.Array[
+            fx.Int32, (b_max_passes * THREADS * 4) if split_b else 1, 16
+        ]
+
+    hg = F.head_groups(s, tp, blocks, no_rearm=ug_synced)
+    ra0, ra1 = F.rearm_bounds(tp, hg, blocks, no_rearm=ug_synced)
+    if not ug_synced:
+        L.need(ra0 < ra1, "no CTA past the heads")
     nexp = L.EXPERTS if tpx else local  # route flag entries
     nslot = TX.slots_max(s) if tpx else local  # union slots
     ylocal = TX.slots_cta(s, tp) if tpx else local  # a CTA's down slots
-    y_pick = (not tpx) and (s > L.TILE_M)
+    max_ut = R.max_ut_tiles(s, local)
 
     @fx.struct
     class XqLds:
         xq: fx.Array[fx.Int32, E.xq_lds_words(s, y_pick), 16]
+
+    @fx.struct
+    class ShDnLds:
+        hs: fx.Array[
+            fx.Int32, (56 * (1024 + gemv.LDS_PAD) // 2) if y_pick else 1, 16
+        ]
+        red1: fx.Array[fx.Float32, WAVES * 64 * 4 if y_pick else 1, 16]
+
+    @fx.struct
+    class ArLds:
+        buf: fx.Array[fx.Float32, E.xq_lds_words(s, y_pick) if y_pick else 1, 16]
 
     @fx.struct
     class YLds:
@@ -379,31 +446,37 @@ def build_layer(key: LayerBuild):
             else E.y_lds_words(ylocal, sp, blocks),
             16,
         ]
-        # In `y_pick` mode, union `ssq`, `rstd`, and 2nd `red` half with `XqLds`
-        # so 16-token `XqLds` (132.25 KiB) + `Smem` fits cleanly in <= 156 KiB!
-        ssq: fx.Array[fx.Float32, ylocal * sp if y_pick else 1, 16]
+        # In compacted `y_pick` mode, `ssq` is pick-indexed (`s * TOPK` floats)
+        ssq: fx.Array[fx.Float32, s * L.TOPK if y_pick else 1, 16]
         rstd: fx.Array[fx.Float32, sp * L.TOPK if y_pick else 1, 16]
         red1: fx.Array[fx.Float32, WAVES * 64 * 4 if y_pick else 1, 16]
 
     @fx.union
     class StageLds:
         o: OLds
+        b: BLds
         xq: XqLds
+        shdn: ShDnLds
+        ar: ArLds
         y: YLds
 
     def smem(red_halves):
         @fx.struct
         class Smem:
             red: fx.Array[fx.Float32, red_halves * WAVES * 64 * 4, 16]
-            rs: fx.Array[fx.Float32, 16, 16]
+            rs: fx.Array[fx.Int32, 16, 16]
             route: fx.Array[fx.Int32, sp * 2 * L.TOPK, 16]
             flag: fx.Array[fx.Int32, nexp, 16]
             expert: fx.Array[fx.Int32, nslot, 16]
-            kof: fx.Array[fx.Int32, nslot * sp, 16]
+            kof: fx.Array[fx.Int8, 1 if y_pick else nslot * sp, 16]
+            u_off: fx.Array[fx.Int32, (local + 1) if y_pick else 1, 16]
+            u_pick: fx.Array[fx.Int32, (s * L.TOPK) if y_pick else 1, 16]
+            ut_u: fx.Array[fx.Int32, max_ut if y_pick else 1, 16]
+            ut_base: fx.Array[fx.Int32, max_ut if y_pick else 1, 16]
+            ut_cnt: fx.Array[fx.Int32, max_ut if y_pick else 1, 16]
             scan: fx.Array[fx.Int32, WAVES, 16]
             ssq: fx.Array[fx.Float32, 1 if y_pick else ylocal * sp, 16]
             rstd: fx.Array[fx.Float32, 1 if y_pick else sp * L.TOPK, 16]
-            stats: fx.Array[fx.Float32, sp * B.STAT_SLOTS, 16]
             dnc: fx.Array[fx.Int32, 4, 16]  # `E.down_slot`'s counts by `red` pair
 
         return Smem
@@ -420,7 +493,9 @@ def build_layer(key: LayerBuild):
     name = f"ergo_mono_layer_tp{tp}_s{s}" + (f"_b{blocks}" if blocks != BLOCKS else "")
     name += "_pcie" if pcie_ar else ""
     name += "_ar2bf16" if (pcie_ar and key.pcie_ar2_bf16) else ""
+    name += "_nont" if not key.weight_nt else ""
     name += "_prof" if key.profile_stages else ""
+    name += f"_ar{key.pcie_ar_cap}" if key.pcie_ar_cap != 16 else ""
     name += "_tpx" if tpx else ""
     name += "_mxsu" if key.shared_up_mxfp8 else ""
     name += "_mxsd" if key.shared_down_mxfp8 else ""
@@ -500,7 +575,15 @@ def build_layer(key: LayerBuild):
                 "blocks": blocks,
                 "pcie_ar": pcie_ar,
                 "pcie_ar2_bf16": pcie_ar and key.pcie_ar2_bf16,
+                "ug_synced": ug_synced,
+                "early_ar2": early_ar2,
+                "weight_nt": key.weight_nt,
+                "pcie_ar_cap": key.pcie_ar_cap,
+                "max_ut": max_ut,
+                "prof_en": key.profile_stages,
+                "prof_slots": PROF_SLOTS,
                 "y_pick": y_pick,
+                "split_b": split_b,
                 "core": core_k,
                 "local": local,
                 "slots": nslot,
@@ -525,15 +608,25 @@ def build_layer(key: LayerBuild):
                 "rs": lds.rs.ptr,
                 "xl": st_lds.o.peek().xl.ptr,
                 "xq_lds": st_lds.xq.peek().xq.ptr,
+                "shdn_hs": st_lds.shdn.peek().hs.ptr,
+                "shdn_red1": st_lds.shdn.peek().red1.ptr,
+                "ar_lds": st_lds.ar.peek().buf.ptr,
+                "ar_lds_words": E.xq_lds_words(s, y_pick) if y_pick else 0,
                 "y_lds": st_lds.y.peek().y.ptr,
                 "ssq_lds": st_lds.y.peek().ssq.ptr if y_pick else lds.ssq.ptr,
                 "rstd_lds": st_lds.y.peek().rstd.ptr if y_pick else lds.rstd.ptr,
-                "stats": lds.stats.ptr,
+                "stats": st_lds.b.peek().stats.ptr,
+                "bcache": st_lds.b.peek().bcache.ptr,
                 "rt": {
                     "route": lds.route.ptr,
                     "flag": lds.flag.ptr,
                     "expert": lds.expert.ptr,
                     "kof": lds.kof.ptr,
+                    "u_off": lds.u_off.ptr,
+                    "u_pick": lds.u_pick.ptr,
+                    "ut_u": lds.ut_u.ptr,
+                    "ut_base": lds.ut_base.ptr,
+                    "ut_cnt": lds.ut_cnt.ptr,
                     "scan": lds.scan.ptr,
                 },
                 "peer": {} if pcie_ar else _peers(peers, own, epoch, tp, blocks),
@@ -586,6 +679,23 @@ def build_layer(key: LayerBuild):
                 c["epoch"] = epoch
                 c["pcie_ctr_idx"] = guard.GUARD_WORDS + blocks
                 c["pcie_slot_bytes"] = AR_PCIE.slot_bytes(2 * S_MAX)
+                seq0 = AR_PCIE.read_seq(c)
+                if const_expr(s > AR_PCIE.HCA_MAX_ROWS):
+                    c["ar1_read"] = AR_PCIE.ag_addr(c, seq0, s)
+                    c["ar1_read_cm"] = CM_SYS
+                if const_expr(early_ar2):
+                    c["ar2_read"] = AR_PCIE.ag_addr(c, seq0 + 1, s)
+                    c["ar2_read_cm"] = CM_SYS
+                    c["ar3_read"] = AR_PCIE.ag_addr(c, seq0 + 2, s)
+                    c["ar3_read_cm"] = CM_SYS
+                elif const_expr(2 * s > AR_PCIE.HCA_MAX_ROWS):
+                    ar23_ag = AR_PCIE.ag_addr(c, seq0 + 1, 2 * s)
+                    c["ar2_read"] = ar23_ag
+                    c["ar2_read_cm"] = CM_SYS
+                    c["ar3_read"] = ar23_ag + fx.Int64(s * H * 2)
+                    c["ar3_read_cm"] = CM_SYS
+            else:
+                seq0 = fx.Int32(0)
             c["cp"] = {
                 n: (sreg(scratch, scr[n][0], n), scr[n][1] // CP.COPIES)
                 for n in CP.FLAGS
@@ -633,99 +743,256 @@ def build_layer(key: LayerBuild):
                         AR_PCIE.signal_ready(c, "ar1_rdy")
                 if bid < NRED:
                     if const_expr(pcie_ar):
-                        AR_PCIE.run(c, "ar1_in", "ar1_out", "ar1_rdy", "ar1_done", s)
+                        AR_PCIE.run(
+                            c, "ar1_in", "ar1_out", "ar1_rdy", "ar1_done", s, seq0
+                        )
                         AR_PCIE.wait_done(c, "ar1_done", s)
                     B.stage_attn_boundary(c, bid)
             else:
-                # 128-CU folding: CTAs 0..63 run attn_boundary (with CTAs 0..ar_ctas-1
-                # running the 2-socket PCIe AR1 when pcie_ar=True); CTAs 64..127
-                # prefetch router weights during AR1, run router, then self-
-                # contained shared_up (zero SPART) while 0..63 start ug.
+                # 128-CU folding: when `split_b` (S > 16), ALL 128 CTAs run oproj,
+                # attn_boundary (token-split 2x parallelism + BLds cache), then
+                # CTAs 64..127 run router + shared_up + shared_down + AR2 while
+                # CTAs 0..63 immediately enter route + dynamic ug!
                 is_r = bid >= R0
-                if is_r:
-                    issued = B.o_issue(c)
-                    B.run_oproj(c, issued)
-                    if const_expr(pcie_ar):
-                        AR_PCIE.signal_ready(c, "ar1_rdy")
-                    rops = R.router_loads(c, bid - R0)
-                    B.wait_x(c)
-                    R.stage_router(c, bid - R0, rops)
-                    SH.stage_up_folded(c, bid - R0)
-                if ~is_r:
+                if const_expr(split_b):
                     B.run_oproj(c, B.o_issue(c))
                     _prof_mark(c, prof, 1)
-                    if const_expr(pcie_ar):
-                        AR_PCIE.signal_ready(c, "ar1_rdy")
-                        AR_PCIE.run(c, "ar1_in", "ar1_out", "ar1_rdy", "ar1_done", s)
-                        AR_PCIE.wait_done(c, "ar1_done", s)
-                    _prof_mark(c, prof, 2)
-                    B.stage_attn_boundary(c, bid)
-                    _prof_mark(c, prof, 3)
-            # ---- the route and routed experts start immediately without
-            # waiting for shared_up (CTAs 0..127 overlap ug with shared_up);
-            # shared_down runs after run_down / stage_enorm so wait_hs is free,
-            # rstd hand-off is hidden, and AR2 overlaps combine.
-            B.wait_x(c)
-            R.local_route(c)
-            nu = R.load_union(c, tpx)
-            _prof_mark(c, prof, 4)
+                    AR_PCIE.signal_ready(c, "ar1_rdy")
+                    if ~is_r:
+                        AR_PCIE.run(
+                            c,
+                            "ar1_in",
+                            "ar1_out",
+                            "ar1_rdy",
+                            "ar1_done",
+                            s,
+                            seq0,
+                            prof_base=2,
+                            zero_copy=True,
+                        )
+                    AR_PCIE.wait_done(c, "ar1_done", s)
+                    _prof_mark(c, prof, 5)
+                    B.stage_attn_boundary_split(c)
+                    _prof_mark(c, prof, 6)
+                    # All 128 CTAs execute token-split router (2x faster router -> cuts rtU_c0 & c64!)
+                    rops_128 = R.router_loads(c, bid % NRED)
+                    B.wait_x(c)
+                    R.stage_router_split128(c, rops_128, B.split_s0(s))
+                    _prof_mark(c, prof, 7)
+                    if is_r:
+                        SH.stage_up_folded(c, bid - R0)
+                        _prof_mark(c, prof, 8)
+                        d0_64 = [SH.down_loads(c, (bid - R0) + 64 * j) for j in range(2)]
+                        SH.wait_hs(c)
+                        SH.run_down_folded64(c, bid - R0, d0_64)
+                        _prof_mark(c, prof, 25)
+                        AR_PCIE.signal_ready_idx(c, "ar2_rdy", bid - R0)
+                        AR_PCIE.run_addr(
+                            c,
+                            c["ar23_in"],
+                            c["ar23_out"],
+                            "ar2_rdy",
+                            None,
+                            s,
+                            seq0 + 1,
+                            wbid=bid - R0,
+                            n_producers=NRED,
+                            zero_copy=True,
+                            ar_cap=8,
+                        )
+                        _prof_mark(c, prof, 26)
+                else:
+                    if is_r:
+                        issued = B.o_issue(c)
+                        B.run_oproj(c, issued)
+                        _prof_mark(c, prof, 1)
+                        if const_expr(pcie_ar):
+                            AR_PCIE.signal_ready(c, "ar1_rdy")
+                        rops = R.router_loads(c, bid - R0)
+                        B.wait_x(c)
+                        _prof_mark(c, prof, 6)
+                        R.stage_router(c, bid - R0, rops)
+                        _prof_mark(c, prof, 7)
+                        SH.stage_up_folded(c, bid - R0)
+                        _prof_mark(c, prof, 8)
+                        if const_expr(early_ar2):
+                            d0 = [SH.down_loads(c, (bid - R0) + 64 * j) for j in range(2)]
+                            SH.wait_hs(c)
+                            SH.run_down_folded64(c, bid - R0, d0)
+                            _prof_mark(c, prof, 25)
+                            AR_PCIE.signal_ready_idx(c, "ar2_rdy", bid - R0)
+                            AR_PCIE.run_addr(
+                                c,
+                                c["ar23_in"],
+                                c["ar23_out"],
+                                "ar2_rdy",
+                                None,
+                                s,
+                                seq0 + 1,
+                                wbid=bid - R0,
+                                n_producers=NRED,
+                                zero_copy=True,
+                            )
+                            _prof_mark(c, prof, 26)
+                    if ~is_r:
+                        B.run_oproj(c, B.o_issue(c))
+                        _prof_mark(c, prof, 1)
+                        if const_expr(pcie_ar):
+                            AR_PCIE.signal_ready(c, "ar1_rdy")
+                            AR_PCIE.run_addr(
+                                c,
+                                c["ar1_in"],
+                                c["ar1_out"],
+                                "ar1_rdy",
+                                "ar1_done",
+                                s,
+                                seq0,
+                                prof_base=2,
+                                zero_copy=True,
+                            )
+                            AR_PCIE.wait_done(c, "ar1_done", s)
+                        _prof_mark(c, prof, 5)
+                        B.stage_attn_boundary(c, bid)
+                        _prof_mark(c, prof, 6)
+            # ---- route & routed experts
+            if const_expr(not split_b):
+                B.wait_x(c)
+            if const_expr(y_pick):
+                R.local_route_parallel(c)
+                nu, n_ut, n_hot = R.load_union_compact(c)
+            else:
+                R.local_route(c)
+                nu = R.load_union(c, tpx)
+                n_ut = None
+                n_hot = None
+            _prof_mark(c, prof, 9)
+            _prof_val(c, prof, 24, n_ut if const_expr(y_pick) else nu)
+            _prof_val(c, prof, 27, nu)
             X = TX if tpx else E
-            w0 = X.run_ug(c, nu)
-            _prof_mark(c, prof, 5)
-            # the shared down's weights (EP: in flight under the last
-            # slot; TPX: after the SSQE pushes)
-            dops = X.run_down(
-                c,
-                nu,
-                w0,
-                lambda: [SH.down_loads(c, bid + blocks * j) for j in range(2)],
+            w0 = (
+                X.run_ug(c, nu, n_ut=n_ut, n_hot=n_hot)
+                if const_expr(not tpx)
+                else X.run_ug(c, nu)
             )
-            _prof_mark(c, prof, 6)
-            # TPX: the enorm on the CTAs that finish down first, after
-            # their shared down
+            _prof_mark(c, prof, 10)
+            # the shared down's weights (skipped when early_ar2 already ran it)
+            fin_cb = (
+                (lambda: [])
+                if early_ar2
+                else (lambda: [SH.down_loads(c, bid + blocks * j) for j in range(2)])
+            )
+            dops = (
+                X.run_down(c, nu, w0, fin_cb, n_ut=n_ut)
+                if const_expr(not tpx)
+                else X.run_down(c, nu, w0, fin_cb)
+            )
+            _prof_mark(c, prof, 11)
             if const_expr(not tpx):
                 X.stage_enorm(c)
-            _prof_mark(c, prof, 7)
-            SH.wait_hs(c)
-            SH.run_down_groups(c, dops)
-            _prof_mark(c, prof, 8)
+            _prof_mark(c, prof, 12)
+            if const_expr(not early_ar2):
+                SH.wait_hs(c)
+                _prof_mark(c, prof, 13)
+                SH.run_down_groups(c, dops)
+                _prof_mark(c, prof, 14)
+            else:
+                _prof_mark(c, prof, 13)
+                _prof_mark(c, prof, 14)
             if const_expr(tpx):
                 X.stage_enorm(c)
             X.stage_combine(c)
-            _prof_mark(c, prof, 9)
+            _prof_mark(c, prof, 15)
             if const_expr(pcie_ar):
                 AR_PCIE.signal_ready(c, "ar23_rdy")
-            if bid < NRED:
-                if const_expr(pcie_ar):
-                    AR_PCIE.run(
-                        c, "ar23_in", "ar23_out", "ar23_rdy", "ar23_done", 2 * s
+            if const_expr(split_b):
+                if bid < NRED:
+                    AR_PCIE.run_addr(
+                        c,
+                        c["ar23_in"] + fx.Int64(s * H * 2),
+                        c["ar23_out"] + fx.Int64(s * H * 2),
+                        "ar23_rdy",
+                        "ar23_done",
+                        s,
+                        seq0 + 2,
+                        prof_base=16,
+                        zero_copy=True,
                     )
-                    AR_PCIE.wait_done(c, "ar23_done", 2 * s)
-                _prof_mark(c, prof, 10)
+                AR_PCIE.wait_done(c, "ar23_done", s)
+                if (bid == 0) & (tid < 16):
+                    bo.buffer_store(
+                        fx.Int32(0), rsrc(c["ug_ctr"]), tid, cache_modifier=CM_DEV
+                    )
+                AR_PCIE.bump_seq(c, seq0, 3)
+                _prof_mark(c, prof, 20)
+                B.stage_ffn_boundary_split(c)
+                CP.publish(c, "outf", bid)
+                _prof_mark(c, prof, 21)
+            elif bid < NRED:
+                if const_expr(pcie_ar):
+                    if const_expr(early_ar2):
+                        AR_PCIE.run_addr(
+                            c,
+                            c["ar23_in"] + fx.Int64(s * H * 2),
+                            c["ar23_out"] + fx.Int64(s * H * 2),
+                            "ar23_rdy",
+                            "ar23_done",
+                            s,
+                            seq0 + 2,
+                            prof_base=16,
+                            zero_copy=True,
+                        )
+                        AR_PCIE.wait_done(c, "ar23_done", s)
+                    else:
+                        AR_PCIE.run(
+                            c,
+                            "ar23_in",
+                            "ar23_out",
+                            "ar23_rdy",
+                            "ar23_done",
+                            2 * s,
+                            seq0 + 1,
+                            prof_base=16,
+                            zero_copy=True,
+                        )
+                        AR_PCIE.wait_done(c, "ar23_done", 2 * s)
+                    if const_expr(ug_synced):
+                        if (bid == 0) & (tid < 16):
+                            bo.buffer_store(
+                                fx.Int32(0), rsrc(c["ug_ctr"]), tid, cache_modifier=CM_DEV
+                            )
+                    AR_PCIE.bump_seq(c, seq0, 3 if early_ar2 else 2)
+                _prof_mark(c, prof, 20)
                 B.stage_ffn_boundary(c, bid)
                 # OUTF: for the next layer's front and the INTER re-arm
                 CP.publish(c, "outf", bid)
-                _prof_mark(c, prof, 11)
+                _prof_mark(c, prof, 21)
             # ---- the next layer's attention front (`front` != 0)
             if front != 0:
-                nctas = F.gemv_ctas(blocks)
+                f_start = F.gemv_start(blocks, no_rearm=ug_synced)
+                nctas = F.gemv_ctas(blocks, no_rearm=ug_synced)
                 ntasks = F.tasks(tp)
-                if (bid >= F.F0) & (bid < F.F0 + nctas):
-                    t0 = bid - F.F0
+                if (bid >= f_start) & (bid < f_start + nctas):
+                    t0 = bid - f_start
                     fops = F.loads(c, t0)
                     F.wait_out(c)
+                    _prof_mark(c, prof, 22)
                     full = ntasks // nctas
                     rem = ntasks % nctas
                     if const_expr(s > L.TILE_M):
-                        # Avoid double-buffering two 64-VGPR wqkv tasks at S > 16
-                        F.stage_gemv(c, t0, fops)
-                        for m in range_constexpr(1, full):
-                            tk = t0 + m * nctas
-                            F.stage_gemv(c, tk, F.loads(c, tk))
-                        if const_expr(rem > 0):
-                            last_tk = t0 + full * nctas
-                            if t0 < rem:
-                                F.stage_gemv(c, last_tk, F.loads(c, last_tk))
+                        if const_expr(
+                            y_pick and full == 2 and rem == 0 and (nctas % F.PARTS == 0)
+                        ):
+                            F.stage_gemv_pair(c, t0, t0 + nctas, fops)
+                        else:
+                            # Avoid double-buffering two 64-VGPR wqkv tasks at S > 16
+                            F.stage_gemv(c, t0, fops)
+                            for m in range_constexpr(1, full):
+                                tk = t0 + m * nctas
+                                F.stage_gemv(c, tk, F.loads(c, tk))
+                            if const_expr(rem > 0):
+                                last_tk = t0 + full * nctas
+                                if t0 < rem:
+                                    F.stage_gemv(c, last_tk, F.loads(c, last_tk))
                     else:
                         for m in range_constexpr(full - 1):
                             fops_nxt = F.loads(c, t0 + (m + 1) * nctas)
@@ -746,9 +1013,10 @@ def build_layer(key: LayerBuild):
                     h = bid - h0
                     F.stage_head(c, h % F.heads(tp), h // F.heads(tp), hg)
             # the CTAs past the heads re-arm INTER (`E.inter_ready`)
-            if (bid >= ra0) & (bid < ra1):
-                E.stage_inter_rearm(c, bid - ra0, ra1 - ra0)
-            _prof_mark(c, prof, 12)
+            if const_expr(ra0 < ra1):
+                if (bid >= ra0) & (bid < ra1):
+                    E.stage_inter_rearm(c, bid - ra0, ra1 - ra0)
+            _prof_mark(c, prof, 23)
 
     @flyc.jit
     def launch(

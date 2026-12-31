@@ -33,7 +33,7 @@ MAX_DEADLINE_S = 60.0
 MIN_DEADLINE_S = 5.0
 # the widest step the launch takes on upstream 256-CU xGMI / TP4 vs 128-CU TP8 PCIe
 MAX_ROWS_XGMI = 16
-MAX_ROWS_PCIE = 56
+MAX_ROWS_PCIE = 112
 MAX_ROWS = MAX_ROWS_PCIE
 FRONT_ABI = ("w_qkv", "q_norm_w", "k_norm_w", "cos_sin", "positions", "q_out", "k_out",
              "v_out", "kv_cache", "slot_mapping", "k_scale", "v_scale")  # fmt: skip
