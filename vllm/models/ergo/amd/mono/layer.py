@@ -70,6 +70,9 @@ from vllm.models.ergo.amd.mono.stages import tpx as TX
 
 SOURCES = kernel_sources(__name__)
 H, S_MAX = L.HIDDEN, L.MAX_TOKENS
+# Upstream xGMI peer buffer width (2 * TILE_M = 32): preserves MI355X/MI350X
+# uncached PeerBuffer HBM (~54 MiB/GPU) when S_MAX grows for 128-CU PCIe AR.
+XGMI_S_MAX = 2 * L.TILE_M
 NRED = L.NRED
 TAG_SLOTS = 256
 FLAGS_OFF = 0  # the guard's peer flags, the peer buffer's first bytes
@@ -231,12 +234,13 @@ TPX_REGIONS = ("tssqe", "tinter", "tinters")
 
 
 def peer_layout(tp: int = L.TP, blocks: int = BLOCKS):
-    """One parity's peer regions at the widest width: every rank's wo, shared
-    and routed partials, `[src rank][token][hidden]` bf16 pairs; the column
-    owners' row sums (`B.push_stats`, tagged pairs); then TPX's."""
-    ar = tp * S_MAX * H // 2
-    st = NRED * S_MAX * B.STAT_SLOTS
-    picks = S_MAX * L.TOPK
+    """One parity's peer regions at the widest xGMI width (`XGMI_S_MAX`): every
+    rank's wo, shared and routed partials, `[src rank][token][hidden]` bf16
+    pairs; the column owners' row sums (`B.push_stats`, tagged pairs); then
+    TPX's."""
+    ar = tp * XGMI_S_MAX * H // 2
+    st = NRED * XGMI_S_MAX * B.STAT_SLOTS
+    picks = XGMI_S_MAX * L.TOPK
     return pair_layout(
         [("ar1", ar), ("ar2", ar), ("ar3", ar), ("st1", st), ("st2", st)]
         + [
@@ -336,6 +340,11 @@ def build_layer(key: LayerBuild):
     L.need(1 <= s <= S_MAX, f"{s} rows: the launch takes 1 .. {S_MAX}")
     if pcie_ar:
         L.need(tp == 8 and not key.tpx, "pcie_ar requires TP8 without TPX")
+    if s > L.TILE_M:
+        L.need(
+            pcie_ar and blocks == 128 and not key.tpx,
+            f"{s} rows (> {L.TILE_M}) requires 128-CU TP8 PCIe AR without TPX",
+        )
     core_k, local, si = L.core(tp), L.local(tp), L.si(tp)
     sp = L.s_pad(s)
     scr = scratch_layout(s, tp, blocks, pcie_ar=pcie_ar)

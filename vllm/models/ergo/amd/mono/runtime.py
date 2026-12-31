@@ -31,8 +31,10 @@ logger = init_logger(__name__)
 # a wait's deadline: half of the watchdog's timeout, at most this (`common.guard`)
 MAX_DEADLINE_S = 60.0
 MIN_DEADLINE_S = 5.0
-# the widest step the launch takes (the launch builds up to `layout.MAX_TOKENS`)
-MAX_ROWS = 64
+# the widest step the launch takes on upstream 256-CU xGMI / TP4 vs 128-CU TP8 PCIe
+MAX_ROWS_XGMI = 16
+MAX_ROWS_PCIE = 56
+MAX_ROWS = MAX_ROWS_PCIE
 FRONT_ABI = ("w_qkv", "q_norm_w", "k_norm_w", "cos_sin", "positions", "q_out", "k_out",
              "v_out", "kv_cache", "slot_mapping", "k_scale", "v_scale")  # fmt: skip
 
@@ -117,6 +119,27 @@ def _use_pcie_ar(tp_size: int, blocks: int) -> bool:
     return blocks == 128
 
 
+def max_rows(
+    blocks: int | None = None,
+    pcie_ar: bool | None = None,
+    tp_size: int = 8,
+    tpx: bool = False,
+) -> int:
+    """Maximum decoded/verified rows served by the monokernel for this device
+    and collective path.
+
+    256-CU xGMI GPUs (MI355X/MI350X), TP4, and TPX keep the upstream
+    `MAX_ROWS_XGMI = 16` cap; 128-CU TP8 PCIe (MI350P, non-TPX) unlocks
+    high-batch decode up to `MAX_ROWS_PCIE`."""
+    if tpx or tp_size != 8:
+        return MAX_ROWS_XGMI
+    if blocks is None:
+        blocks = _device_blocks()
+    if pcie_ar is None:
+        pcie_ar = _use_pcie_ar(tp_size, blocks)
+    return MAX_ROWS_PCIE if (blocks == 128 and pcie_ar) else MAX_ROWS_XGMI
+
+
 def _device_refusals() -> list[str]:
     """The GPU and FlyDSL: the kernels are CDNA4 (gfx950) code, and the launch
     keeps one CTA resident on every compute unit, so a partitioned GPU (fewer
@@ -160,13 +183,17 @@ def config_refusals(vllm_config) -> list[str]:
         reasons.append("no pipeline or data parallelism")
     if pc.enable_eplb or pc.use_sequence_parallel_moe:
         reasons.append("no EPLB or sequence-parallel MoE")
-    if pc.use_ubatching and pc.dbo_decode_token_threshold <= MAX_ROWS:
+    row_cap = max_rows(
+        tp_size=pc.tensor_parallel_size,
+        tpx=vllm_config.kernel_config.monokernel_tp_experts,
+    )
+    if pc.use_ubatching and pc.dbo_decode_token_threshold <= row_cap:
         # a micro-batched step would run two launches of one width at once on
         # the same scratch and epoch; decode steps of fewer tokens than the
         # threshold are not micro-batched
         reasons.append(
-            f"no micro-batched decode steps of at most {MAX_ROWS} tokens "
-            f"(dbo_decode_token_threshold > {MAX_ROWS})"
+            f"no micro-batched decode steps of at most {row_cap} tokens "
+            f"(dbo_decode_token_threshold > {row_cap})"
         )
     if deadline_s(vllm_config) < MIN_DEADLINE_S:
         reasons.append(
@@ -255,7 +282,11 @@ def launch_widths(vllm_config, decode_query_len: int) -> tuple[int, ...]:
             decode_cudagraph_capture_max_tokens(cc),
         )
         sizes = [n * q for n, q in shapes]
-    return tuple(sorted({s for s in sizes if 1 <= s <= MAX_ROWS}))
+    row_cap = max_rows(
+        tp_size=vllm_config.parallel_config.tensor_parallel_size,
+        tpx=vllm_config.kernel_config.monokernel_tp_experts,
+    )
+    return tuple(sorted({s for s in sizes if 1 <= s <= row_cap}))
 
 
 def _layer_tensors(layer, next_norm) -> dict:
@@ -470,7 +501,11 @@ class ErgoMono:
             logger.warning(
                 "Ergo monokernel: vLLM captures no FULL decode graph of at most "
                 "%d tokens; every step runs the regular layers",
-                MAX_ROWS,
+                max_rows(
+                    self.blocks,
+                    tp_size=self.tp_size,
+                    tpx=vllm_config.kernel_config.monokernel_tp_experts,
+                ),
             )
         eps = model.layers[0].post_attention_norm.variance_epsilon
         kv_bs = vllm_config.cache_config.block_size

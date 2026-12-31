@@ -180,10 +180,14 @@ def test_launch_widths_are_the_captured_decode_graphs(
         CUDAGraphMode.FULL_DECODE_ONLY,
         decode_query_lens=config.get_decode_cudagraph_query_lens(decode_query_len),
     )
+    row_cap = runtime.max_rows(
+        tp_size=config.parallel_config.tensor_parallel_size,
+        tpx=config.kernel_config.monokernel_tp_experts,
+    )
     captured = {
         d.num_tokens
         for d in manager._capture_descs[CUDAGraphMode.FULL]
-        if d.num_tokens <= runtime.MAX_ROWS
+        if d.num_tokens <= row_cap
     }
     widths = runtime.launch_widths(config, decode_query_len)
     assert widths == tuple(sorted(captured)) and widths
@@ -198,7 +202,7 @@ def test_launch_widths_are_the_captured_decode_graphs(
 BOUNDS = {"res_out": (0.9999, 6e-3), "out": (0.999, 6e-3)}
 
 # (tp, TP-sharded experts, MXFP8 shared up / down, widths): 1, 2, 3, 16,
-# high-batch DSpark c4/c8 verify widths (28, 36, 56 up to MAX_ROWS=64);
+# high-batch DSpark c4/c8 verify widths (28, 36, 56 on 128-CU TP8 PCIe);
 # TP-sharded experts up to their widest (15).
 CASES = {
     "tp8-ep": (8, False, (False, False), (1, 2, 3, 8, 15, 16)),
@@ -572,8 +576,17 @@ def _remote(case: str):
 def test_layer_launch_matches_the_reference(
     monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    tp = CASES[case][0]
+    tp, tpx, _, widths = CASES[case]
     if torch.accelerator.device_count() < tp:
         pytest.skip(f"needs {tp} GPUs")
+    from vllm.models.ergo.amd.mono import layout as L
+    from vllm.models.ergo.amd.mono import runtime
+
+    if max(widths) > L.TILE_M:
+        blocks = runtime._device_blocks()
+        if not (blocks == 128 and runtime._use_pcie_ar(tp, blocks) and not tpx):
+            pytest.skip(
+                "high-batch S > 16 mono is enabled for 128-CU TP8 PCIe AR only"
+            )
     pytest.importorskip("flydsl")
     multi_process_parallel(monkeypatch, tp, 1, _remote(case))

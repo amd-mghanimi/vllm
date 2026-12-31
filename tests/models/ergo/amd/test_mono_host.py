@@ -54,10 +54,51 @@ def test_verify_steps_of_one_and_two_sequences_run_mono(step, seqs):
 
 
 def test_decode_steps_run_mono_up_to_max_rows(step):
-    assert runtime.MAX_ROWS == 64
+    assert runtime.MAX_ROWS_XGMI == 16
+    assert runtime.MAX_ROWS_PCIE == 56
+    assert runtime.MAX_ROWS == 56
     assert all(step(rows) for rows in range(1, runtime.MAX_ROWS + 1))
     assert not step(runtime.MAX_ROWS + 1)
     assert not step(10 * (K + 1))  # 70 rows: the stock model
+
+
+@pytest.mark.parametrize(
+    "blocks, pcie_ar, tp_size, tpx, expected",
+    [
+        (256, False, 8, False, 16),
+        (256, True, 8, False, 16),
+        (128, False, 8, False, 16),
+        (128, True, 4, False, 16),
+        (128, True, 8, True, 16),
+        (128, True, 8, False, 56),
+    ],
+)
+def test_max_rows_gating_by_architecture_and_topology(
+    blocks, pcie_ar, tp_size, tpx, expected
+):
+    assert runtime.max_rows(blocks, pcie_ar, tp_size=tp_size, tpx=tpx) == expected
+
+
+def test_dbo_refusal_respects_per_architecture_max_rows(monkeypatch):
+    monkeypatch.setattr(runtime, "_device_refusals", lambda: [])
+    # 256-CU xGMI (MI355X/MI350X) keeps MAX_ROWS_XGMI = 16
+    monkeypatch.setattr(runtime, "_device_blocks", lambda: 256)
+    monkeypatch.setattr(runtime, "_use_pcie_ar", lambda tp, b: False)
+    cfg = _config()
+    cfg.parallel_config.use_ubatching = True
+    cfg.parallel_config.dbo_decode_token_threshold = 24
+    assert runtime.config_refusals(cfg) == []
+    cfg.parallel_config.dbo_decode_token_threshold = 16
+    got = runtime.config_refusals(cfg)
+    assert len(got) == 1 and "at most 16 tokens" in got[0], got
+    # 128-CU TP8 PCIe (MI350P) serves up to 56 tokens
+    monkeypatch.setattr(runtime, "_device_blocks", lambda: 128)
+    monkeypatch.setattr(runtime, "_use_pcie_ar", lambda tp, b: True)
+    cfg.parallel_config.dbo_decode_token_threshold = 24
+    got = runtime.config_refusals(cfg)
+    assert len(got) == 1 and "at most 56 tokens" in got[0], got
+    cfg.parallel_config.dbo_decode_token_threshold = 57
+    assert runtime.config_refusals(cfg) == []
 
 
 def test_only_built_widths_run_mono(step):
@@ -466,7 +507,7 @@ def test_scratch_and_peer_regions_do_not_overlap(tp, blocks):
 
     for lay, start in [
         (scratch_layout(s, tp, blocks), 0)
-        for s in range(1, runtime.MAX_ROWS + 1)
+        for s in range(1, runtime.max_rows(blocks, pcie_ar=False, tp_size=tp) + 1)
     ] + [(peer_layout(tp, blocks), guard.FLAG_BYTES)]:
         spans = sorted(lay.values())
         assert spans[0][0] >= start
@@ -475,6 +516,20 @@ def test_scratch_and_peer_regions_do_not_overlap(tp, blocks):
     assert peer_buffer_bytes(tp, blocks) >= guard.FLAG_BYTES + 2 * (
         scratch_bytes(peer_layout(tp, blocks)) - guard.FLAG_BYTES
     )
+
+
+def test_xgmi_peer_layout_preserves_upstream_hbm_footprint():
+    """xGMI PeerBuffer stays capped at upstream XGMI_S_MAX = 32 (~54 MiB/GPU),
+    preventing uncached HBM inflation on 256-CU MI355X/MI350X."""
+    pytest.importorskip("flydsl")
+    from vllm.models.ergo.amd.mono.layer import (
+        XGMI_S_MAX,
+        peer_buffer_bytes,
+    )
+
+    assert XGMI_S_MAX == 2 * L.TILE_M == 32
+    xgmi_bytes = peer_buffer_bytes(8, 256, pcie_ar=False)
+    assert 50 * 1024 * 1024 <= xgmi_bytes < 60 * 1024 * 1024, xgmi_bytes
 
 
 def test_pcie_ar_dual_region_peer_and_scratch_layout(monkeypatch):
@@ -499,7 +554,7 @@ def test_pcie_ar_dual_region_peer_and_scratch_layout(monkeypatch):
     assert peer_payload_bytes(pcie_ar=False) == 0
     assert pay_bytes == AR_PCIE.payload_buffer_bytes(L.MAX_TOKENS) and pay_bytes > 0
 
-    for s in range(1, runtime.MAX_ROWS + 1):
+    for s in range(1, runtime.max_rows(128, True) + 1):
         lay = scratch_layout(s, 8, 128, pcie_ar=True)
         for name in PCIE_MAILBOXES + PCIE_BUFFERS:
             assert name in lay and lay[name][1] > 0, (s, name)
@@ -552,6 +607,9 @@ def test_pcie_ar_dual_region_peer_and_scratch_layout(monkeypatch):
         ({"tokens": 16, "tpx": True}, "TPX takes"),
         ({"tp": 4, "pcie_ar": True}, "pcie_ar requires TP8 without TPX"),
         ({"tpx": True, "pcie_ar": True}, "pcie_ar requires TP8 without TPX"),
+        ({"tokens": 28, "blocks": 256, "pcie_ar": False}, "requires 128-CU"),
+        ({"tokens": 28, "blocks": 256, "pcie_ar": True}, "requires 128-CU"),
+        ({"tokens": 28, "blocks": 128, "pcie_ar": False}, "requires 128-CU"),
     ],
 )
 def test_unbuildable_launches_are_refused(over, what):
