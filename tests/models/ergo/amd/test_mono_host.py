@@ -48,18 +48,18 @@ def step(monkeypatch):
     return serves
 
 
-@pytest.mark.parametrize("seqs", [1, 2, 4, 8])
+@pytest.mark.parametrize("seqs", [1, 2, 4, 8, 16])
 def test_verify_steps_of_one_and_two_sequences_run_mono(step, seqs):
     assert step(seqs * (K + 1))
 
 
 def test_decode_steps_run_mono_up_to_max_rows(step):
     assert runtime.MAX_ROWS_XGMI == 16
-    assert runtime.MAX_ROWS_PCIE == 56
-    assert runtime.MAX_ROWS == 56
+    assert runtime.MAX_ROWS_PCIE == 112
+    assert runtime.MAX_ROWS == 112
     assert all(step(rows) for rows in range(1, runtime.MAX_ROWS + 1))
     assert not step(runtime.MAX_ROWS + 1)
-    assert not step(10 * (K + 1))  # 70 rows: the stock model
+    assert not step(17 * (K + 1))  # 119 rows: the stock model
 
 
 @pytest.mark.parametrize(
@@ -70,7 +70,7 @@ def test_decode_steps_run_mono_up_to_max_rows(step):
         (128, False, 8, False, 16),
         (128, True, 4, False, 16),
         (128, True, 8, True, 16),
-        (128, True, 8, False, 56),
+        (128, True, 8, False, 112),
     ],
 )
 def test_max_rows_gating_by_architecture_and_topology(
@@ -91,13 +91,13 @@ def test_dbo_refusal_respects_per_architecture_max_rows(monkeypatch):
     cfg.parallel_config.dbo_decode_token_threshold = 16
     got = runtime.config_refusals(cfg)
     assert len(got) == 1 and "at most 16 tokens" in got[0], got
-    # 128-CU TP8 PCIe (MI350P) serves up to 56 tokens
+    # 128-CU TP8 PCIe (MI350P) serves up to 112 tokens
     monkeypatch.setattr(runtime, "_device_blocks", lambda: 128)
     monkeypatch.setattr(runtime, "_use_pcie_ar", lambda tp, b: True)
     cfg.parallel_config.dbo_decode_token_threshold = 24
     got = runtime.config_refusals(cfg)
-    assert len(got) == 1 and "at most 56 tokens" in got[0], got
-    cfg.parallel_config.dbo_decode_token_threshold = 57
+    assert len(got) == 1 and "at most 112 tokens" in got[0], got
+    cfg.parallel_config.dbo_decode_token_threshold = 113
     assert runtime.config_refusals(cfg) == []
 
 
@@ -649,10 +649,10 @@ def test_launch_compiles(key, blocks, monkeypatch):
     flyc.compile(launch, *[0] * len(ABI), compile_only=True)
 
 
-@pytest.mark.parametrize("tokens", [1, 7, 16, 28, 36, 56])
+@pytest.mark.parametrize("tokens", [1, 7, 16, 28, 36, 56, 72, 112])
 def test_pcie_ar_launch_compiles(tokens, monkeypatch):
     """128-CU TP8 cached-IPC 2-socket PCIe all-reduce builds compile for gfx950
-    across decode and high-batch DSpark verify widths (S=1..56)."""
+    across decode and high-batch DSpark verify widths (S=1..112)."""
     flyc = pytest.importorskip("flydsl.compiler")
     from vllm.models.ergo.amd.mono.layer import ABI, LayerBuild, build_layer
 
@@ -670,7 +670,7 @@ def test_pcie_ar_launch_compiles(tokens, monkeypatch):
     flyc.compile(launch, *[0] * len(ABI), compile_only=True)
 
 
-@pytest.mark.parametrize("tokens", [28, 56])
+@pytest.mark.parametrize("tokens", [28, 56, 72, 112])
 def test_pcie_ar2_bf16_launch_compiles(tokens, monkeypatch):
     """Optional BF16 cross-socket AR2 builds compile cleanly for high-batch S."""
     flyc = pytest.importorskip("flydsl.compiler")

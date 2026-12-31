@@ -28,7 +28,7 @@ from vllm.models.ergo.amd.mono.common.sync import (
     rearm_sent,
     sent_word,
 )
-from vllm.models.ergo.amd.mono.ops import CM_DEV, bf2_f32, bf16_pair, rsrc, traced
+from vllm.models.ergo.amd.mono.ops import CM_DEV, CM_SYS, bf2_f32, bf16_pair, rsrc, traced
 
 H = L.HIDDEN
 
@@ -79,6 +79,21 @@ def push(c, region, t, col, vs, src=None):
             put_sent(c["peer"][region][p], at, w)
 
 
+def _pcie_read_buf_row(c, region, t):
+    """Read buffer, cache modifier, and row index for `region` in PCIe AR mode."""
+    if region == "ar1":
+        if "ar1_read" in c:
+            return c["ar1_read"], c["ar1_read_cm"], t
+        return c["ar1_out"], CM_DEV, t
+    if region == "ar2":
+        if "ar2_read" in c:
+            return c["ar2_read"], c["ar2_read_cm"], t
+        return c["ar23_out"], CM_DEV, t
+    if "ar3_read" in c:
+        return c["ar3_read"], c["ar3_read_cm"], t
+    return c["ar23_out"], CM_DEV, c["S"] + t
+
+
 @traced
 def reduce_many(c, items):
     """The fp32 sum (rank order) of every rank's pair of (token t, columns
@@ -90,14 +105,14 @@ def reduce_many(c, items):
     if fx.const_expr(c.get("pcie_ar", False)):
         out = []
         for r, t, col, _ in items:
-            _, out_buf, row = _pcie_buf_row(c, r, t)
+            out_buf, r_cm, row = _pcie_read_buf_row(c, r, t)
             w = fx.Int32(
                 bo.buffer_load(
                     rsrc(out_buf),
                     (row * H + col) // 2,
                     vec_width=1,
                     dtype=T.i32,
-                    cache_modifier=CM_DEV,
+                    cache_modifier=r_cm,
                 )
             )
             out.append(bf2_f32(w))

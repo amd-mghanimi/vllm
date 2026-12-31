@@ -30,19 +30,23 @@ from vllm.models.ergo.amd.mono.base import (
     block_excl_scan,
     row_sum,
 )
+from vllm.models.ergo.amd.mono.common.ops import wait_vmem
 from vllm.models.ergo.amd.mono.common.sync import _spin
 from vllm.models.ergo.amd.mono.ops import (
     CM_DEV,
     CM_NT,
+    atomic_add,
     ballot,
     bf2_f32,
     bf16_pair,
     bf16_round,
     hw_rsq,
     lds_addr,
+    lds_barrier,
     lds_signal,
     lds_wait_ge,
     rsrc,
+    sched_barrier,
     traced,
     uniform,
     wave_sum,
@@ -52,7 +56,7 @@ from vllm.models.ergo.amd.mono.ops import (
 from vllm.models.ergo.amd.mono.stages import allreduce as AR
 from vllm.models.ergo.amd.mono.stages import front as F
 from vllm.models.ergo.amd.mono.stages.boundary import e8m0, fp8x2
-from vllm.models.ergo.amd.mono.stages.route import pick_weight
+from vllm.models.ergo.amd.mono.stages.route import kof_load, pick_weight
 
 H, I, TOPK = L.HIDDEN, L.INTER, L.TOPK  # noqa: E741
 ROWS, TILE_M = L.ROWS, L.TILE_M
@@ -63,15 +67,19 @@ UG_HALF = UG_STEPS // 2  # 8: half-K chunk for tiled-LDS S > TILE_M (36 VGPRs)
 DN_STEPS = I // L.FP4_STEP // WAVES  # 4: a wave's K eighth of w2
 DOWN_TASKS = H // ROWS  # 512
 XQ_PITCH = H + 16  # bytes of a token's MXFP8 x row in LDS
+XQ_HALF_PITCH = (H // 2) + 16  # bytes of a token's half-K MXFP8 x row in LDS
 INTERS_WORDS = I // 32  # e8m0 words of a pick's INTER row
 
 
 def xq_lds_words(s, y_pick: bool = False):
-    """LDS words of MXFP8 x: `s` tokens for s <= 16, or one `TILE_M` (16-token)
-    tile (135.4 KiB) for tiled-LDS `y_pick` mode at S > 16."""
+    """LDS words of MXFP8 x: `s` tokens for s <= 16, or compacted LDS buffer
+    (132.5 KiB, unioned with `YLds`) holding either 16 tokens full-K OR 32 tokens
+    half-K for `y_pick` at S > 16."""
     if s > TILE_M:
         if y_pick:
-            return (TILE_M * XQ_PITCH + TILE_M * (H // 32)) // 4
+            w16 = (TILE_M * XQ_PITCH + TILE_M * (H // 32)) // 4
+            w32_half = (2 * TILE_M * XQ_HALF_PITCH + 2 * TILE_M * (H // 64)) // 4
+            return max(w16, w32_half)
         return 1
     return (s * XQ_PITCH + s * (H // 32)) // 4
 
@@ -161,6 +169,11 @@ def _expert(rt, u, local):
     return uniform(fx.min(fx.max(fx.ptr_load(rt["expert"] + u), 0), local - 1))
 
 
+def _w_cm(c):
+    """Cache modifier for streaming MXFP4 expert weights (`CM_NT` vs `0`)."""
+    return CM_NT if c.get("weight_nt", True) else 0
+
+
 def ug_loads(c, task, live=None):
     """Task `task`'s w1 operands for this wave (row group 2 g + wave % 2, K
     quarter wave / 2) and its scale words (a word two steps); none read
@@ -174,8 +187,9 @@ def ug_loads(c, task, live=None):
     r_s = rsrc(a["w13s"], local * I * (H // 32))
     rg = 2 * g + wave % 2
     st0 = (wave // 2) * UG_STEPS
+    wcm = _w_cm(c)
     tiles = [
-        _ld4(r_w, L.fp4_tile_dword(rg, H, st0 + i, lane), CM_NT, live)
+        _ld4(r_w, L.fp4_tile_dword(rg, H, st0 + i, lane), wcm, live)
         for i in range(UG_STEPS)
     ]
     words = [
@@ -250,7 +264,10 @@ def ug_task(c, task, ops, half, close):
     col = tid % 32
     for tm in range_constexpr(nt):
         fx.ptr_store(accs[tm], red + (wave * 64 + lane) * 4)
-        gpu.barrier()
+        if const_expr(nt == 1):
+            lds_barrier()
+        else:
+            gpu.barrier()
         t_cnt = min(TILE_M, s - tm * TILE_M)
         v = fx.Float32(0.0)
         for kq in range_constexpr(4):
@@ -265,9 +282,7 @@ def ug_task(c, task, ops, half, close):
         # sign bits clear even for a NaN (`inter_ready`)
         word = (pair | (xshfl(pair, 2) << 16)) & 0x7F7F7F7F
         tg = tm * TILE_M + ti
-        k = fx.ptr_load(
-            rt["kof"] + (fx.min(u, c["local"] - 1) * sp + fx.min(tg, s - 1))
-        )
+        k = kof_load(rt, fx.min(u, c["local"] - 1) * sp + fx.min(tg, s - 1))
         if (ti < t_cnt) & (k >= 0):
             pick = tg * TOPK + k
             if col % 4 == 0:
@@ -317,25 +332,25 @@ def xq_tile_to_lds(c, tm, t_cnt):
     gpu.barrier()
 
 
-def _ug_tile_u(rt, ut, local):
-    """Active union slot index `u` for compacted tile-slot `ut` from `rt["flag"]`."""
-    ut = fx.min(fx.max(ut, 0), local - 1)
-    return uniform(fx.min(fx.max(fx.ptr_load(rt["flag"] + ut), 0), local - 1))
+def _ut_expert_slot(rt, ut, max_ut):
+    ut = fx.min(fx.max(ut, 0), max_ut - 1)
+    return uniform(fx.ptr_load(rt["ut_u"] + ut))
 
 
-def ug_loads_half(c, task_tm, half_k, live=None):
-    """8-step K half (`half_k` in 0..1) of compacted tile task `task_tm` (36 VGPRs)."""
+def ug_loads_half_compact(c, task, half_k, live=None):
+    """8-step K half (`half_k` in 0..1) of compacted tile task `task = ut*128 + g`."""
     lane, wave, a, rt, local = c["lane"], c["wave"], c["args"], c["rt"], c["local"]
-    ut, g = task_tm // UG_GROUPS, task_tm % UG_GROUPS
-    u = _ug_tile_u(rt, ut, local)
+    ut, g = task // UG_GROUPS, task % UG_GROUPS
+    u = _ut_expert_slot(rt, ut, c["max_ut"])
     e = _expert(rt, u, local)
     nw = L.w1_expert_bytes()
     r_w = rsrc(a["w13"] + fx.Int64(e) * nw, nw)
     r_s = rsrc(a["w13s"], local * I * (H // 32))
     rg = 2 * g + wave % 2
     st0 = (wave // 2) * UG_STEPS + half_k * UG_HALF
+    wcm = _w_cm(c)
     tiles = [
-        _ld4(r_w, L.fp4_tile_dword(rg, H, st0 + i, lane), CM_NT, live)
+        _ld4(r_w, L.fp4_tile_dword(rg, H, st0 + i, lane), wcm, live)
         for i in range(UG_HALF)
     ]
     words = [
@@ -345,32 +360,122 @@ def ug_loads_half(c, task_tm, half_k, live=None):
     return tiles, words
 
 
+UG_G_CHUNK = 8  # consecutive g-groups sharing one compacted XqLds load
+
+
+def ug_g_chunk(s: int) -> int:
+    """4 g-groups per work item at S > 56 (32-token hot tiles, 0 VGPR spills,
+    low ug_sync tail skew); 8 at S <= 56 (0 hot experts, minimal xq MALL traffic)."""
+    return 4 if s > 56 else 8
+
+
 @traced
-def ug_task_lds_tile(c, tm, t_cnt, task_tm, ops0, nxt_task=None):
-    """One ug task on 16-token tile `tm` reading MXFP8 x from on-chip LDS
-    (`xq_lds`), double-buffering 8-step K halves (36+36 = 72 VGPRs) so HBM
-    weight loads overlap 100% with LDS-fed MFMAs (`LGKM_CNT`, zero VM_CNT stall)."""
-    s, tid, lane, wave, red, rt, sp, local = (
+def xq_compact_to_lds(c, base_p, m_rem):
+    """Copy `m_rem` (<= 16) compacted tokens' MXFP8 x (`XQ`, `XQS`, device scope)
+    into `xq_lds`: 4-row batched coalesced loads (512 threads x 16 B = 8192 B/row)
+    + `lds_barrier()` (no VMEM drain!)."""
+    s, tid, xl, rt = c["S"], c["tid"], c["xq_lds"], c["rt"]
+    r_x = rsrc(c["xq"], s * H)
+    r_xs = rsrc(c["xqs"], s * H // 32)
+    sbase = TILE_M * XQ_PITCH // 4
+    ti = fx.Int32(0)
+    while ti < m_rem:
+        has1 = (ti + 1) < m_rem
+        has2 = (ti + 2) < m_rem
+        has3 = (ti + 3) < m_rem
+        t0 = uniform(fx.ptr_load(rt["u_pick"] + (base_p + ti))) // TOPK
+        t1 = uniform(fx.ptr_load(rt["u_pick"] + (base_p + fx.min(ti + 1, m_rem - 1)))) // TOPK
+        t2 = uniform(fx.ptr_load(rt["u_pick"] + (base_p + fx.min(ti + 2, m_rem - 1)))) // TOPK
+        t3 = uniform(fx.ptr_load(rt["u_pick"] + (base_p + fx.min(ti + 3, m_rem - 1)))) // TOPK
+        v0 = _ld4(r_x, t0 * (H // 4) + 4 * tid, CM_DEV)
+        v1 = _ld4(r_x, t1 * (H // 4) + 4 * tid, CM_DEV, has1)
+        v2 = _ld4(r_x, t2 * (H // 4) + 4 * tid, CM_DEV, has2)
+        v3 = _ld4(r_x, t3 * (H // 4) + 4 * tid, CM_DEV, has3)
+        fx.ptr_store(v0, xl + (ti * XQ_PITCH // 4 + 4 * tid))
+        if has1:
+            fx.ptr_store(v1, xl + ((ti + 1) * XQ_PITCH // 4 + 4 * tid))
+        if has2:
+            fx.ptr_store(v2, xl + ((ti + 2) * XQ_PITCH // 4 + 4 * tid))
+        if has3:
+            fx.ptr_store(v3, xl + ((ti + 3) * XQ_PITCH // 4 + 4 * tid))
+        if tid < H // 128:
+            sv0 = _ld1(r_xs, t0 * (H // 128) + tid, CM_DEV)
+            sv1 = _ld1(r_xs, t1 * (H // 128) + tid, CM_DEV, has1)
+            sv2 = _ld1(r_xs, t2 * (H // 128) + tid, CM_DEV, has2)
+            sv3 = _ld1(r_xs, t3 * (H // 128) + tid, CM_DEV, has3)
+            fx.ptr_store(sv0, xl + (sbase + ti * (H // 128) + tid))
+            if has1:
+                fx.ptr_store(sv1, xl + (sbase + (ti + 1) * (H // 128) + tid))
+            if has2:
+                fx.ptr_store(sv2, xl + (sbase + (ti + 2) * (H // 128) + tid))
+            if has3:
+                fx.ptr_store(sv3, xl + (sbase + (ti + 3) * (H // 128) + tid))
+        ti = ti + 4
+    lds_barrier()
+
+
+@traced
+def _ug_reduce_store(c, acc, g, base_t, cnt_t):
+    """Reduce one 16-token MFMA accumulator `acc` via `red`, apply ReLU^2 +
+    MXFP8 quant, and store to `inter` / `inters` for `[base_t .. base_t + cnt_t)`."""
+    s, tid, lane, wave, red, rt = (
         c["S"],
         c["tid"],
         c["lane"],
         c["wave"],
         c["red"],
         c["rt"],
-        c["s_pad"],
-        c["local"],
     )
-    ut, g = task_tm // UG_GROUPS, task_tm % UG_GROUPS
-    u = _ug_tile_u(rt, ut, local)
+    ti = tid // 32
+    col = tid % 32
+    fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
+    lds_barrier()
+    v = fx.Float32(0.0)
+    for kq in range_constexpr(4):
+        v = v + _red_at(red, 2 * kq + col // 16, col % 16, fx.min(ti, cnt_t - 1))
+    v = fx.max(v, fx.Float32(0.0))
+    v = v * v
+    amax = v
+    for off in range_constexpr(5):
+        amax = xred(amax, 1 << off, fx.max)
+    code = e8m0(amax)
+    pair = fp8x2(v, xshfl(v, 1), code)
+    word = (pair | (xshfl(pair, 2) << 16)) & 0x7F7F7F7F
+    if ti < cnt_t:
+        pick = fx.ptr_load(rt["u_pick"] + (base_t + ti))
+        if col % 4 == 0:
+            bo.buffer_store(
+                word,
+                rsrc(c["inter"], s * TOPK * I),
+                (pick * I + g * UG_COLS + col) // 4,
+                cache_modifier=CM_DEV,
+            )
+        if col == 0:
+            bo.buffer_store(
+                code,
+                rsrc(c["inters"], s * TOPK * INTERS_WORDS * 4),
+                pick * INTERS_WORDS + g,
+                cache_modifier=CM_DEV,
+            )
+    lds_barrier()
+
+
+@traced
+def ug_task_compact_lds(c, ut, g, base_p, m_rem, ops0, nxt_task=None):
+    """One compacted 16-token ug task reading MXFP8 x from on-chip `xq_lds`
+    (`LGKM_CNT`): `ops1` (K-half 1) and `nxt_ops` (next g's K-half 0) overlap
+    100% with LDS-fed MFMAs with ZERO `VM_CNT` stall!"""
+    lane, wave = c["lane"], c["wave"]
+    task = ut * UG_GROUPS + g
     gg = lane // 16
     st0 = (wave // 2) * UG_STEPS
-    ti_l = fx.min(lane % 16, t_cnt - 1)
+    ti_l = fx.min(lane % 16, m_rem - 1)
     xl = c["xq_lds"]
-    sbase = t_cnt * XQ_PITCH // 4
+    sbase = TILE_M * XQ_PITCH // 4
     acc = fx.Vector.filled(4, 0.0, fx.Float32)
 
     # Prefetch K-half 1 before running K-half 0's LDS-fed MFMAs (zero VM_CNT stall!)
-    ops1 = ug_loads_half(c, task_tm, 1)
+    ops1 = ug_loads_half_compact(c, task, 1)
     tiles0, words0 = ops0
     for i in range_constexpr(UG_HALF):
         st = st0 + i
@@ -388,9 +493,9 @@ def ug_task_lds_tile(c, tm, t_cnt, task_tm, ops0, nxt_task=None):
         sa = _code(words0[i // 2], L.scale_byte(wave % 2, i % 2))
         acc = mfma_a4b8(tiles0[i], xb, acc, sa, sb)
 
-    # Prefetch next task's K-half 0 before running K-half 1's LDS-fed MFMAs!
+    # Prefetch next g-group's K-half 0 before running K-half 1's LDS-fed MFMAs!
     if const_expr(nxt_task is not None):
-        nxt_ops = ug_loads_half(c, nxt_task, 0)
+        nxt_ops = ug_loads_half_compact(c, nxt_task, 0)
     else:
         nxt_ops = ops0
     tiles1, words1 = ops1
@@ -410,96 +515,427 @@ def ug_task_lds_tile(c, tm, t_cnt, task_tm, ops0, nxt_task=None):
         sa = _code(words1[i // 2], L.scale_byte(wave % 2, i % 2))
         acc = mfma_a4b8(tiles1[i], xb, acc, sa, sb)
 
-    ti = tid // 32
-    col = tid % 32
-    fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
-    gpu.barrier()
-    v = fx.Float32(0.0)
-    for kq in range_constexpr(4):
-        v = v + _red_at(red, 2 * kq + col // 16, col % 16, fx.min(ti, t_cnt - 1))
-    v = fx.max(v, fx.Float32(0.0))
-    v = v * v
-    amax = v
-    for off in range_constexpr(5):
-        amax = xred(amax, 1 << off, fx.max)
-    code = e8m0(amax)
-    pair = fp8x2(v, xshfl(v, 1), code)
-    word = (pair | (xshfl(pair, 2) << 16)) & 0x7F7F7F7F
-    tg = tm * TILE_M + ti
-    k = fx.ptr_load(rt["kof"] + (u * sp + fx.min(tg, s - 1)))
-    if (ti < t_cnt) & (k >= 0):
-        pick = tg * TOPK + k
-        if col % 4 == 0:
-            bo.buffer_store(
-                word,
-                rsrc(c["inter"], s * TOPK * I),
-                (pick * I + g * UG_COLS + col) // 4,
-                cache_modifier=CM_DEV,
-            )
-        if col == 0:
-            bo.buffer_store(
-                code,
-                rsrc(c["inters"], s * TOPK * INTERS_WORDS * 4),
-                pick * INTERS_WORDS + g,
-                cache_modifier=CM_DEV,
-            )
-    gpu.barrier()
+    _ug_reduce_store(c, acc, g, base_p, m_rem)
     return nxt_ops
 
 
 @traced
-def run_ug(c, nu):
-    """The union's ug tasks over every CTA, from CTA 255 down; the next task's
-    weights in flight under this one's MFMAs (the first ones under the x copy
-    into LDS), and under the CTA's last task the first down slot's w2 tiles
-    and scale words instead (returned for `run_down`)."""
-    s, tid, lane, wave, rt, sp, blocks = (
-        c["S"],
-        c["tid"],
+def xq_compact_half_to_lds(c, base_p, m_rem, half_k):
+    """Copy `m_rem` (17..32) compacted tokens' K-half `half_k` (0 or 1; 4096 B
+    of MXFP8 codes + 128 B of scales per token) coalesced into `xq_lds`
+    (132.5 KiB total, 4 tokens/iter batched MALL loads, `lds_barrier()`)."""
+    s, tid, xl, rt = c["S"], c["tid"], c["xq_lds"], c["rt"]
+    r_x = rsrc(c["xq"], s * H)
+    r_xs = rsrc(c["xqs"], s * H // 32)
+    sbase_half = (2 * TILE_M) * (XQ_HALF_PITCH // 4)
+    tok_in_pair = tid // 256  # 0 for waves 0..3, 1 for waves 4..7 (wave-uniform!)
+    vec_in_tok = tid % 256
+    wp = vec_in_tok // 64
+    q_in_wp = vec_in_tok % 64
+    half_off_dw = (wp * 2048 + half_k * 1024) // 4 + 4 * q_in_wp
+    s_tok = tid // 32
+    s_v = tid % 32
+    s_wp = s_v // 8
+    s_j = s_v % 8
+    s_off_dw = s_wp * 16 + half_k * 8 + s_j
+    ti = fx.Int32(0)
+    while ti < m_rem:
+        ti0 = ti + tok_in_pair
+        has0 = ti0 < m_rem
+        ti1 = ti + 2 + tok_in_pair
+        has1 = ti1 < m_rem
+        pick0 = uniform(fx.ptr_load(rt["u_pick"] + (base_p + fx.min(ti0, m_rem - 1))))
+        t0 = pick0 // TOPK
+        pick1 = uniform(fx.ptr_load(rt["u_pick"] + (base_p + fx.min(ti1, m_rem - 1))))
+        t1 = pick1 // TOPK
+        v0 = _ld4(r_x, t0 * (H // 4) + half_off_dw, CM_DEV, has0)
+        v1 = _ld4(r_x, t1 * (H // 4) + half_off_dw, CM_DEV, has1)
+        if has0:
+            fx.ptr_store(v0, xl + (ti0 * (XQ_HALF_PITCH // 4) + 4 * vec_in_tok))
+        if has1:
+            fx.ptr_store(v1, xl + (ti1 * (XQ_HALF_PITCH // 4) + 4 * vec_in_tok))
+        if tid < 64:
+            sti0 = ti + s_tok
+            shas0 = sti0 < m_rem
+            sti1 = ti + 2 + s_tok
+            shas1 = sti1 < m_rem
+            st0 = fx.ptr_load(rt["u_pick"] + (base_p + fx.min(sti0, m_rem - 1))) // TOPK
+            st1 = fx.ptr_load(rt["u_pick"] + (base_p + fx.min(sti1, m_rem - 1))) // TOPK
+            sv0 = _ld1(r_xs, st0 * (H // 128) + s_off_dw, CM_DEV, shas0)
+            sv1 = _ld1(r_xs, st1 * (H // 128) + s_off_dw, CM_DEV, shas1)
+            if shas0:
+                fx.ptr_store(sv0, xl + (sbase_half + sti0 * 32 + s_v))
+            if shas1:
+                fx.ptr_store(sv1, xl + (sbase_half + sti1 * 32 + s_v))
+        ti = ti + 4
+    lds_barrier()
+
+
+@traced
+def ug_chunk_32_lds(c, ut, g0, base_p, m_rem, g_chunk):
+    """Exact 1.0x-`w1` 2-pass K-half dual-tile `ug` for hot experts (`17 <= m_rem <= 32`):
+    loads each K-half of all `m_rem` tokens ONCE into `xq_lds` for all `g_chunk`
+    g-groups, hoists `(e, r_w, r_s)` ONCE per expert, and shares every loaded `w1`
+    register across BOTH 16-token tiles with `sched_barrier()` to bound live VGPRs
+    (`0` VGPR spills!)."""
+    lane, wave, xl, a, rt, local = (
         c["lane"],
         c["wave"],
+        c["xq_lds"],
+        c["args"],
         c["rt"],
-        c["s_pad"],
-        c["blocks"],
+        c["local"],
     )
-    y_pick = c.get("y_pick", False)
-    if const_expr(y_pick):
-        nt = L.ntiles(s)
-        for tm in range_constexpr(nt):
-            t_cnt = min(TILE_M, s - tm * TILE_M)
-            # Compact active expert slots for tile `tm` into `rt["flag"]`
-            # (unused after `load_union` in `y_pick` mode).
-            act_u = fx.Int32(0)
-            if tid < nu:
-                for tt in range_constexpr(t_cnt):
-                    kk = fx.ptr_load(rt["kof"] + (tid * sp + tm * TILE_M + tt))
-                    act_u = (kk >= 0).select(fx.Int32(1), act_u)
-            slot_tm, nu_tm = block_excl_scan(act_u, lane, wave, rt["scan"])
-            gpu.barrier()
-            if (tid < nu) & (act_u == 1):
-                fx.ptr_store(fx.Int32(tid), rt["flag"] + slot_tm)
-            gpu.barrier()
-            nu_tm = uniform(nu_tm)
-            total_tm = nu_tm * UG_GROUPS
-            last_tm = total_tm - 1
-            task_tm = c["bid"]
-            # Prefetch task 0's K-half 0 under the coalesced xq tile copy into LDS
-            ops = ug_loads_half(
-                c, fx.max(fx.min(task_tm, last_tm), 0), 0, task_tm < total_tm
+    wp = wave // 2
+    gg = lane // 16
+    ti0 = lane % 16
+    ti1 = fx.min(fx.Int32(TILE_M) + (lane % 16), m_rem - 1)
+    sbase_half = (2 * TILE_M) * (XQ_HALF_PITCH // 4)
+    u = _ut_expert_slot(rt, ut, c["max_ut"])
+    e = _expert(rt, u, local)
+    nw = L.w1_expert_bytes()
+    r_w = rsrc(a["w13"] + fx.Int64(e) * nw, nw)
+    r_s = rsrc(a["w13s"], local * I * (H // 32))
+    wcm = _w_cm(c)
+
+    def _load_w(g_cur, half_k):
+        rg = 2 * g_cur + wave % 2
+        st0 = wp * UG_STEPS + half_k * UG_HALF
+        ts = [
+            _ld4(r_w, L.fp4_tile_dword(rg, H, st0 + j, lane), wcm)
+            for j in range(UG_HALF)
+        ]
+        ws = [
+            _ld1(r_s, L.scale_dword(e, I, H, rg, st0 + 2 * j, lane), 0)
+            for j in range(UG_HALF // 2)
+        ]
+        return ts, ws
+
+    acc0 = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(g_chunk)]
+    acc1 = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(g_chunk)]
+
+    # --- Pass 0: K-half 0 ---
+    xq_compact_half_to_lds(c, base_p, m_rem, 0)
+    ops = _load_w(g0, 0)
+    for sub in range_constexpr(g_chunk):
+        if const_expr(sub + 1 < g_chunk):
+            nxt_ops = _load_w(g0 + sub + 1, 0)
+        sched_barrier()
+        tiles, words = ops
+        a0, a1 = acc0[sub], acc1[sub]
+        for i in range_constexpr(UG_HALF):
+            if const_expr(i == 4):
+                sched_barrier()
+            sa = _code(words[i // 2], L.scale_byte(wave % 2, i % 2))
+            at0 = ti0 * (XQ_HALF_PITCH // 4) + wp * 256 + i * 32 + 4 * gg
+            lo0 = fx.Vector(
+                fx.ptr_load(xl + at0, result_type=fx.Vector.make_type(4, fx.Int32))
             )
-            xq_tile_to_lds(c, tm, t_cnt)
-            while task_tm + blocks < total_tm:
-                ops = ug_task_lds_tile(
-                    c, tm, t_cnt, task_tm, ops, nxt_task=task_tm + blocks
-                )
-                task_tm = task_tm + blocks
-            if task_tm < total_tm:
-                ug_task_lds_tile(c, tm, t_cnt, task_tm, ops, nxt_task=None)
-        w0 = down_wloads(c, fx.Int32(0), nu > 0)
+            hi0 = fx.Vector(
+                fx.ptr_load(xl + (at0 + 16), result_type=fx.Vector.make_type(4, fx.Int32))
+            )
+            xb0 = fx.Vector.from_elements(
+                [lo0[d] for d in range(4)] + [hi0[d] for d in range(4)], fx.Int32
+            )
+            sb0 = _code(fx.ptr_load(xl + (sbase_half + ti0 * 32 + wp * 8 + i)), gg)
+            a0 = mfma_a4b8(tiles[i], xb0, a0, sa, sb0)
+
+            at1 = ti1 * (XQ_HALF_PITCH // 4) + wp * 256 + i * 32 + 4 * gg
+            lo1 = fx.Vector(
+                fx.ptr_load(xl + at1, result_type=fx.Vector.make_type(4, fx.Int32))
+            )
+            hi1 = fx.Vector(
+                fx.ptr_load(xl + (at1 + 16), result_type=fx.Vector.make_type(4, fx.Int32))
+            )
+            xb1 = fx.Vector.from_elements(
+                [lo1[d] for d in range(4)] + [hi1[d] for d in range(4)], fx.Int32
+            )
+            sb1 = _code(fx.ptr_load(xl + (sbase_half + ti1 * 32 + wp * 8 + i)), gg)
+            a1 = mfma_a4b8(tiles[i], xb1, a1, sa, sb1)
+        acc0[sub], acc1[sub] = a0, a1
+        if const_expr(sub + 1 < g_chunk):
+            ops = nxt_ops
+    lds_barrier()
+
+    # --- Pass 1: K-half 1 + reduce/store both 16-token tiles ---
+    xq_compact_half_to_lds(c, base_p, m_rem, 1)
+    ops = _load_w(g0, 1)
+    for sub in range_constexpr(g_chunk):
+        if const_expr(sub + 1 < g_chunk):
+            nxt_ops = _load_w(g0 + sub + 1, 1)
+        sched_barrier()
+        tiles, words = ops
+        a0, a1 = acc0[sub], acc1[sub]
+        for i in range_constexpr(UG_HALF):
+            if const_expr(i == 4):
+                sched_barrier()
+            sa = _code(words[i // 2], L.scale_byte(wave % 2, i % 2))
+            at0 = ti0 * (XQ_HALF_PITCH // 4) + wp * 256 + i * 32 + 4 * gg
+            lo0 = fx.Vector(
+                fx.ptr_load(xl + at0, result_type=fx.Vector.make_type(4, fx.Int32))
+            )
+            hi0 = fx.Vector(
+                fx.ptr_load(xl + (at0 + 16), result_type=fx.Vector.make_type(4, fx.Int32))
+            )
+            xb0 = fx.Vector.from_elements(
+                [lo0[d] for d in range(4)] + [hi0[d] for d in range(4)], fx.Int32
+            )
+            sb0 = _code(fx.ptr_load(xl + (sbase_half + ti0 * 32 + wp * 8 + i)), gg)
+            a0 = mfma_a4b8(tiles[i], xb0, a0, sa, sb0)
+
+            at1 = ti1 * (XQ_HALF_PITCH // 4) + wp * 256 + i * 32 + 4 * gg
+            lo1 = fx.Vector(
+                fx.ptr_load(xl + at1, result_type=fx.Vector.make_type(4, fx.Int32))
+            )
+            hi1 = fx.Vector(
+                fx.ptr_load(xl + (at1 + 16), result_type=fx.Vector.make_type(4, fx.Int32))
+            )
+            xb1 = fx.Vector.from_elements(
+                [lo1[d] for d in range(4)] + [hi1[d] for d in range(4)], fx.Int32
+            )
+            sb1 = _code(fx.ptr_load(xl + (sbase_half + ti1 * 32 + wp * 8 + i)), gg)
+            a1 = mfma_a4b8(tiles[i], xb1, a1, sa, sb1)
+        _ug_reduce_store(c, a0, g0 + sub, base_p, fx.Int32(TILE_M))
+        _ug_reduce_store(
+            c, a1, g0 + sub, base_p + fx.Int32(TILE_M), m_rem - fx.Int32(TILE_M)
+        )
+        if const_expr(sub + 1 < g_chunk):
+            ops = nxt_ops
+
+
+@traced
+def _ug_sync_and_w0_mb(c, n_items, use_ut=False):
+    """Original zero-contention `ug_done` mailbox barrier for S <= 16."""
+    wait_vmem()
+    gpu.barrier()
+    if c["tid"] == 0:
+        c["put"](c["ug_done"], c["bid"], 1)
+    if const_expr(use_ut):
+        w0 = down_wloads_ut(c, fx.Int32(0), n_items > 0, pair=0)
+    else:
+        w0 = down_wloads(c, fx.Int32(0), n_items > 0, pair=0)
+    if c["tid"] < c["blocks"]:
+        c["poll"]([(c["ug_done"], c["tid"], 1)])
+    gpu.barrier()
+    return w0
+
+
+@traced
+def _ug_sync_and_w0(c, nu, my_done, total_items, use_ut=False, n_ut=None):
+    """Drain INTER/INTERS stores from items executed by this CTA, atomically
+    credit `ug_done_ctr` (`ug_ctr + 4`), prefetch expert 0's `w2`, and wait
+    ONLY until all `total_items` ug items complete — decoupling slow `AR2`
+    CTAs from blocking `down` on the other 112 compute CTAs!"""
+    done_addr = c["ug_ctr"] + fx.Int64(4)
+    if my_done > 0:
+        wait_vmem()
+        gpu.barrier()
+        if c["tid"] == 0:
+            atomic_add(done_addr, my_done)
+    if const_expr(use_ut):
+        w0 = down_wloads_ut(c, fx.Int32(0), n_ut > 0, pair=0)
+    else:
+        w0 = down_wloads(c, fx.Int32(0), nu > 0, pair=0)
+    if total_items > 0:
+        if c["tid"] == 0:
+            _spin(
+                lambda: fx.Int32(
+                    bo.buffer_load(
+                        rsrc(done_addr),
+                        0,
+                        vec_width=1,
+                        dtype=T.i32,
+                        cache_modifier=CM_DEV,
+                    )
+                ),
+                lambda v: v < total_items,
+            )
+        gpu.barrier()
+    return w0
+
+
+@traced
+def ug_chunk_16_lds(c, ut, g0, base_p, m_rem, g_chunk):
+    """Compacted 16-token full-K pure-LDS `ug` chunk (`1 <= m_rem <= 16`) with
+    `(e, r_w, r_s)` hoisted ONCE per expert across all `g_chunk` g-groups."""
+    lane, wave, xl, a, rt, local = (
+        c["lane"],
+        c["wave"],
+        c["xq_lds"],
+        c["args"],
+        c["rt"],
+        c["local"],
+    )
+    xq_compact_to_lds(c, base_p, fx.min(m_rem, fx.Int32(TILE_M)))
+    u = _ut_expert_slot(rt, ut, c["max_ut"])
+    e = _expert(rt, u, local)
+    nw = L.w1_expert_bytes()
+    r_w = rsrc(a["w13"] + fx.Int64(e) * nw, nw)
+    r_s = rsrc(a["w13s"], local * I * (H // 32))
+    wcm = _w_cm(c)
+    wp = wave // 2
+    gg = lane // 16
+    st0 = wp * UG_STEPS
+    ti_l = fx.min(lane % 16, m_rem - 1)
+    sbase = TILE_M * XQ_PITCH // 4
+
+    def _lw(g_cur, half_k):
+        rg = 2 * g_cur + wave % 2
+        sth = st0 + half_k * UG_HALF
+        ts = [
+            _ld4(r_w, L.fp4_tile_dword(rg, H, sth + j, lane), wcm)
+            for j in range(UG_HALF)
+        ]
+        ws = [
+            _ld1(r_s, L.scale_dword(e, I, H, rg, sth + 2 * j, lane), 0)
+            for j in range(UG_HALF // 2)
+        ]
+        return ts, ws
+
+    ops0 = _lw(g0, 0)
+    for sub in range_constexpr(g_chunk):
+        g_cur = g0 + sub
+        acc = fx.Vector.filled(4, 0.0, fx.Float32)
+        ops1 = _lw(g_cur, 1)
+        tiles0, words0 = ops0
+        for i in range_constexpr(UG_HALF):
+            st = st0 + i
+            at = (ti_l * XQ_PITCH + st * 128 + 16 * gg) // 4
+            lo = fx.Vector(
+                fx.ptr_load(xl + at, result_type=fx.Vector.make_type(4, fx.Int32))
+            )
+            hi = fx.Vector(
+                fx.ptr_load(xl + (at + 16), result_type=fx.Vector.make_type(4, fx.Int32))
+            )
+            xb = fx.Vector.from_elements(
+                [lo[d] for d in range(4)] + [hi[d] for d in range(4)], fx.Int32
+            )
+            sb = _code(fx.ptr_load(xl + (sbase + ti_l * (H // 128) + st)), gg)
+            sa = _code(words0[i // 2], L.scale_byte(wave % 2, i % 2))
+            acc = mfma_a4b8(tiles0[i], xb, acc, sa, sb)
+        if const_expr(sub + 1 < g_chunk):
+            nxt_ops = _lw(g_cur + 1, 0)
+        tiles1, words1 = ops1
+        for i in range_constexpr(UG_HALF):
+            st = st0 + UG_HALF + i
+            at = (ti_l * XQ_PITCH + st * 128 + 16 * gg) // 4
+            lo = fx.Vector(
+                fx.ptr_load(xl + at, result_type=fx.Vector.make_type(4, fx.Int32))
+            )
+            hi = fx.Vector(
+                fx.ptr_load(xl + (at + 16), result_type=fx.Vector.make_type(4, fx.Int32))
+            )
+            xb = fx.Vector.from_elements(
+                [lo[d] for d in range(4)] + [hi[d] for d in range(4)], fx.Int32
+            )
+            sb = _code(fx.ptr_load(xl + (sbase + ti_l * (H // 128) + st)), gg)
+            sa = _code(words1[i // 2], L.scale_byte(wave % 2, i % 2))
+            acc = mfma_a4b8(tiles1[i], xb, acc, sa, sb)
+        _ug_reduce_store(c, acc, g_cur, base_p, m_rem)
+        if const_expr(sub + 1 < g_chunk):
+            ops0 = nxt_ops
+
+
+@traced
+def run_ug(c, nu, n_ut=None, n_hot=None):
+    """The union's ug tasks over every CTA; in `y_pick` mode (S > 16) runs
+    compacted 16-token (S <= 56) or 32-token (S > 56) expert tiles with
+    coalesced `xq` LDS staging + dynamic work stealing + decoupled `ug_done_ctr`."""
+    s, tid, rt, blocks = c["S"], c["tid"], c["rt"], c["blocks"]
+    y_pick = c.get("y_pick", False)
+    ug_synced = c.get("ug_synced", False)
+    use_ug32 = s > 56
+    if const_expr(y_pick):
+        g_chunk = ug_g_chunk(s)
+        chunks_per_ut = UG_GROUPS // g_chunk
+        total_items = n_ut * chunks_per_ut
+        if const_expr(ug_synced):
+            ctr_addr = c["ug_ctr"]
+            if tid == 0:
+                fx.ptr_store(atomic_add(ctr_addr, 1), c["rs"])
+            gpu.barrier()
+            item = uniform(fx.ptr_load(c["rs"]))
+            rs_par = fx.Int32(0)
+            my_done = fx.Int32(0)
+            while item < total_items:
+                ut = item // chunks_per_ut
+                g0 = (item % chunks_per_ut) * g_chunk
+                base_p = uniform(fx.ptr_load(rt["ut_base"] + ut))
+                m_rem = uniform(fx.ptr_load(rt["ut_cnt"] + ut))
+                # Issue next item's atomic claim BEFORE xq copy & g-chunk (0 stall!)
+                if tid == 0:
+                    fx.ptr_store(atomic_add(ctr_addr, 1), c["rs"] + (1 - rs_par))
+                if const_expr(use_ug32):
+                    if m_rem > TILE_M:
+                        ug_chunk_32_lds(c, ut, g0, base_p, m_rem, g_chunk)
+                    else:
+                        ug_chunk_16_lds(c, ut, g0, base_p, m_rem, g_chunk)
+                else:
+                    ug_chunk_16_lds(c, ut, g0, base_p, m_rem, g_chunk)
+                my_done = my_done + 1
+                rs_par = 1 - rs_par
+                item = uniform(fx.ptr_load(c["rs"] + rs_par))
+            if const_expr(c.get("prof_en", False)):
+                if tid == 0:
+                    from vllm.models.ergo.amd.mono.common.ops import clock as _clk
+                    _t = _clk()
+                    _off30 = (c["bid"] * c["prof_slots"] + 30) * 2
+                    bo.buffer_store(fx.Int32(_t), rsrc(c["prof"]), _off30, cache_modifier=CM_DEV)
+                    bo.buffer_store(fx.Int32(_t >> 32), rsrc(c["prof"]), _off30 + 1, cache_modifier=CM_DEV)
+                    _off28 = (c["bid"] * c["prof_slots"] + 28) * 2
+                    bo.buffer_store(fx.Int32(my_done), rsrc(c["prof"]), _off28, cache_modifier=CM_DEV)
+                    bo.buffer_store(fx.Int32(0), rsrc(c["prof"]), _off28 + 1, cache_modifier=CM_DEV)
+            return _ug_sync_and_w0(
+                c, nu, my_done, total_items, use_ut=False, n_ut=n_ut
+            )
+        item = c["bid"]
+        while item < total_items:
+            ut = item // chunks_per_ut
+            g0 = (item % chunks_per_ut) * g_chunk
+            base_p = uniform(fx.ptr_load(rt["ut_base"] + ut))
+            m_rem = uniform(fx.ptr_load(rt["ut_cnt"] + ut))
+            if const_expr(use_ug32):
+                if m_rem > TILE_M:
+                    ug_chunk_32_lds(c, ut, g0, base_p, m_rem, g_chunk)
+                else:
+                    ug_chunk_16_lds(c, ut, g0, base_p, m_rem, g_chunk)
+            else:
+                ug_chunk_16_lds(c, ut, g0, base_p, m_rem, g_chunk)
+            item = item + blocks
+        w0 = down_wloads(c, fx.Int32(0), nu > 0, pair=0)
         gpu.barrier()
         return w0
     total = nu * UG_GROUPS
     last = total - 1
+    if const_expr(ug_synced):
+        ctr_addr = c["ug_ctr"]
+        if tid == 0:
+            t0_c = atomic_add(ctr_addr, 2)
+            fx.ptr_store(t0_c, c["rs"])
+            fx.ptr_store(t0_c + 1, c["rs"] + 1)
+        gpu.barrier()
+        task_s = uniform(fx.ptr_load(c["rs"]))
+        nxt_s = uniform(fx.ptr_load(c["rs"] + 1))
+        my_done = fx.Int32(0)
+        if task_s < total:
+            ops_s = ug_loads(c, task_s)
+            if const_expr(s <= TILE_M):
+                xq_to_lds(c)
+            half_s = fx.Int32(0)
+            while task_s < total:
+                has_nxt = nxt_s < total
+                # Issue atomic BEFORE nxt_ops so wave 0 never waits for nxt_ops!
+                if (tid == 0) & has_nxt:
+                    fx.ptr_store(atomic_add(ctr_addr, 1), c["rs"] + (2 + half_s))
+                nxt_ops = ug_loads(c, fx.min(nxt_s, last), has_nxt)
+                ug_task(c, task_s, ops_s, half_s, close=False)
+                my_done = my_done + 1
+                claimed = uniform(fx.ptr_load(c["rs"] + (2 + half_s)))
+                half_s = 1 - half_s
+                ops_s = nxt_ops
+                task_s = nxt_s
+                nxt_s = claimed
+        return _ug_sync_and_w0_mb(c, nu, use_ut=False)
     task = c["bid"]
     ops = ug_loads(c, fx.max(fx.min(task, last), 0), task < total)
     if const_expr(s <= TILE_M):
@@ -527,7 +963,7 @@ def _load_inter_tile(c, u, tm, live_u=None):
     ti = lane % 16
     tg = fx.min(tm * TILE_M + ti, s - 1)
     slots = c["slots"]
-    k = fx.ptr_load(rt["kof"] + (fx.min(fx.max(u, 0), slots - 1) * sp + tg))
+    k = kof_load(rt, fx.min(fx.max(u, 0), slots - 1) * sp + tg)
     live = (k >= 0) & (tm * TILE_M + ti < s)
     if const_expr(live_u is not None):
         live = live & live_u
@@ -597,8 +1033,8 @@ def _inter_tile_ready(c, u, tm, xs=None):
 
 def inter_ready(c, u, ops):
     """`down_loads`' `ops` of slot u with its INTER tile ready (at s > 16
-    `down_slot` waits on each tile itself)."""
-    if const_expr(c["S"] > TILE_M):
+    `down_slot` waits on each tile itself; skipped when `ug_synced=True`)."""
+    if const_expr(c["S"] > TILE_M or c.get("ug_synced", False)):
         return ops
     return (*ops[:-1], _inter_tile_ready(c, u, 0, ops[-1]))
 
@@ -651,12 +1087,13 @@ def down_wloads(c, u, live=None, pair=0):
     r_s = rsrc(a["w2s"], local * H * (I // 32))
     st0 = wave * DN_STEPS
     rg0, rg1 = bid + blocks * (2 * pair), bid + blocks * (2 * pair + 1)
+    wcm = _w_cm(c)
     tiles0 = [
-        _ld4(r_w, L.fp4_tile_dword(rg0, I, st0 + i, lane), CM_NT, live)
+        _ld4(r_w, L.fp4_tile_dword(rg0, I, st0 + i, lane), wcm, live)
         for i in range(DN_STEPS)
     ]
     tiles1 = [
-        _ld4(r_w, L.fp4_tile_dword(rg1, I, st0 + i, lane), CM_NT, live)
+        _ld4(r_w, L.fp4_tile_dword(rg1, I, st0 + i, lane), wcm, live)
         for i in range(DN_STEPS)
     ]
     words0 = [
@@ -668,6 +1105,33 @@ def down_wloads(c, u, live=None, pair=0):
         for i in range(DN_STEPS // 2)
     ]
     return tiles0, tiles1, words0, words1
+
+
+def down_wloads_ut(c, ut, live=None, pair=0):
+    """`down_wloads` indexed by compacted tile `ut` (`u = rt["ut_u"][ut]`)."""
+    u = _ut_expert_slot(c["rt"], ut, c["max_ut"])
+    return down_wloads(c, u, live=live, pair=pair)
+
+
+def _load_inter_tile_compact(c, base_p, m_rem):
+    """Load `DN_STEPS` of INTER/INTERS for compacted tile `[base_p .. base_p + m_rem)`."""
+    s, lane, wave, rt = c["S"], c["lane"], c["wave"], c["rt"]
+    st0 = wave * DN_STEPS
+    gg = lane // 16
+    ti = lane % 16
+    live = ti < m_rem
+    pick = fx.ptr_load(rt["u_pick"] + (base_p + fx.min(ti, m_rem - 1)))
+    r_i = rsrc(c["inter"], s * TOPK * I)
+    r_is = rsrc(c["inters"], s * TOPK * INTERS_WORDS * 4)
+    cm = c["inter_cm"]
+    xs = []
+    for i in range(DN_STEPS):
+        at = (pick * I + (st0 + i) * 128 + 16 * gg) // 4
+        lo = _ld4(r_i, at, cm, live)
+        hi = _ld4(r_i, at + 16, cm, live)
+        sb = _ld1(r_is, pick * INTERS_WORDS + 4 * (st0 + i) + gg, cm, live)
+        xs.append((lo, hi, sb))
+    return xs
 
 
 @traced
@@ -798,7 +1262,7 @@ def down_slot(c, u, ops, rgs=None, j=None, pair=0, pairs_per_slot=1):
                     tt, r = tid // ROWS, tid % ROWS
                     tc = fx.min(tt, t_cnt - 1)
                     tg = tm * TILE_M + tt
-                    k = fx.ptr_load(rt["kof"] + (xs_u * sp + fx.min(tg, s - 1)))
+                    k = kof_load(rt, xs_u * sp + fx.min(tg, s - 1))
                     y0 = bf16_round(row_sum(red, r, tc))
                     y0_hi = xshfl(y0, 1)
                     y1 = bf16_round(row_sum(red1, r, tc))
@@ -871,123 +1335,216 @@ def down_slot(c, u, ops, rgs=None, j=None, pair=0, pairs_per_slot=1):
 
 
 @traced
-def down_slot_fused4(c, u, w0, w1):
-    """Fused 4-row-group down for 128-CU S > TILE_M (`y_pick=True`): reads
-    INTER once per active 16-token tile for all 4 row groups, skips empty
-    `(u, tm)` tiles CTA-uniformly via `ballot`, and uses dual `red` buffer."""
-    s, bid, tid, lane, wave, red, red1, rt, sp, blocks = (
+def _down_reduce_pair_store(c, acc0, acc1, base_p, m_rem, p_off, sq_in=None):
+    """Dual-red reduce of one pair of row groups (`p_off`, `p_off+1`) -> `y_lds`
+    and accumulate `sq_tot`."""
+    s, tid, lane, wave, red, red1, rt = (
         c["S"],
-        c["bid"],
         c["tid"],
         c["lane"],
         c["wave"],
         c["red"],
         c["red1"],
         c["rt"],
-        c["s_pad"],
-        c["blocks"],
     )
-    nt = L.ntiles(s)
     down_per = 4
-    t0, t1, s0, s1 = w0
-    t2, t3, s2, s3 = w1
-    rg0, rg1 = bid, bid + blocks
-    rg2, rg3 = bid + 2 * blocks, bid + 3 * blocks
-    for tm in range_constexpr(nt):
-        t_cnt = min(TILE_M, s - tm * TILE_M)
-        tk_k = fx.ptr_load(
-            rt["kof"] + (u * sp + fx.min(tm * TILE_M + (lane % 16), s - 1))
-        )
-        has_tok = ballot((lane < t_cnt) & (tk_k >= 0)) != 0
-        if has_tok:
-            xs = _inter_tile_ready(c, u, tm)
-            sq_tot = fx.Float32(0.0)
-            for pair in range_constexpr(2):
-                if const_expr(pair == 0):
-                    pa, pb, sa_w, sb_w = t0, t1, s0, s1
-                    rga, rgb = rg0, rg1
-                else:
-                    pa, pb, sa_w, sb_w = t2, t3, s2, s3
-                    rga, rgb = rg2, rg3
-                acc0 = fx.Vector.filled(4, 0.0, fx.Float32)
-                acc1 = fx.Vector.filled(4, 0.0, fx.Float32)
-                for i in range_constexpr(DN_STEPS):
-                    lo, hi, sb = xs[i]
-                    xb = fx.Vector.from_elements(
-                        [lo[d] for d in range(4)] + [hi[d] for d in range(4)], fx.Int32
-                    )
-                    sa0 = _code(sa_w[i // 2], (i % 2) * 2 + rga % 2)
-                    sa1 = _code(sb_w[i // 2], (i % 2) * 2 + rgb % 2)
-                    acc0 = mfma_a4b8(pa[i], xb, acc0, sa0, sb)
-                    acc1 = mfma_a4b8(pb[i], xb, acc1, sa1, sb)
-                fx.ptr_store(acc0, red + (wave * 64 + lane) * 4)
-                fx.ptr_store(acc1, red1 + (wave * 64 + lane) * 4)
-                gpu.barrier()
-                sq = fx.Float32(0.0)
-                if tid < ROWS * TILE_M:
-                    tt, r = tid // ROWS, tid % ROWS
-                    tc = fx.min(tt, t_cnt - 1)
-                    tg = tm * TILE_M + tt
-                    k = fx.ptr_load(rt["kof"] + (u * sp + fx.min(tg, s - 1)))
-                    y0 = bf16_round(row_sum(red, r, tc))
-                    y0_hi = xshfl(y0, 1)
-                    y1 = bf16_round(row_sum(red1, r, tc))
-                    y1_hi = xshfl(y1, 1)
-                    if (r % 2 == 0) & (tt < t_cnt) & (k >= 0):
-                        rp = r // 2
-                        fx.ptr_store(
-                            bf16_pair(y0, y0_hi).bitcast(fx.Int32),
-                            c["y_lds"]
-                            + (
-                                ((k * down_per + 2 * pair + 0) * s + tg) * (ROWS // 2)
-                                + rp
-                            ),
-                        )
-                        fx.ptr_store(
-                            bf16_pair(y1, y1_hi).bitcast(fx.Int32),
-                            c["y_lds"]
-                            + (
-                                ((k * down_per + 2 * pair + 1) * s + tg) * (ROWS // 2)
-                                + rp
-                            ),
-                        )
-                    sq = y0 * y0 + y1 * y1
-                sq_tot = sq_tot + sq
-                gpu.barrier()
-            for off in range_constexpr(4):
-                sq_tot = xred(sq_tot, 1 << off, lambda a, b: a + b)
-            if (tid < ROWS * TILE_M) & (tid % ROWS == 0):
-                fx.ptr_store(sq_tot, c["ssq_lds"] + (u * sp + tm * TILE_M + tid // ROWS))
+    fx.ptr_store(acc0, red + (wave * 64 + lane) * 4)
+    fx.ptr_store(acc1, red1 + (wave * 64 + lane) * 4)
+    lds_barrier()
+    sq_tot = fx.Float32(0.0) if const_expr(sq_in is None) else sq_in
+    if tid < ROWS * TILE_M:
+        tt, r = tid // ROWS, tid % ROWS
+        tc = fx.min(tt, m_rem - 1)
+        pick = fx.ptr_load(rt["u_pick"] + (base_p + tc))
+        tg, k = pick // TOPK, pick % TOPK
+        y0 = bf16_round(row_sum(red, r, tc))
+        y0_hi = xshfl(y0, 1)
+        y1 = bf16_round(row_sum(red1, r, tc))
+        y1_hi = xshfl(y1, 1)
+        if (r % 2 == 0) & (tt < m_rem):
+            rp = r // 2
+            fx.ptr_store(
+                bf16_pair(y0, y0_hi).bitcast(fx.Int32),
+                c["y_lds"]
+                + (((k * down_per + p_off) * s + tg) * (ROWS // 2) + rp),
+            )
+            fx.ptr_store(
+                bf16_pair(y1, y1_hi).bitcast(fx.Int32),
+                c["y_lds"]
+                + (((k * down_per + p_off + 1) * s + tg) * (ROWS // 2) + rp),
+            )
+        sq_tot = sq_tot + y0 * y0 + y1 * y1
+    lds_barrier()
+    return sq_tot
 
 
 @traced
-def _down_slots(c, nu, w0, fin):
-    """`run_down`'s slots: slot 0's w2 from `w0`, each next pair/slot's
-    operands in flight under this one's MFMAs, and under the last slot's `fin()`'s
-    loads (the next stage's weights; returned) instead of a dead prefetch."""
+def down_expert_fused4_compact(c, u, w0, nxt_u=None, has_nxt=None):
+    """Exact 1.0x-`w2` fused 4-row-group down on ONE active local expert `u`:
+    - loads `w0` (pair=0, already prefetched) & `w1` (pair=1) ONCE per expert
+      regardless of how many tokens (`1..S`) routed to `u`,
+    - loops over 16-token chunks `[p0 .. p1)` reading each pick's INTER ONCE
+      for all 4 row groups,
+    - prefetches `w_nxt` (expert `u+1`, pair=0) on the final chunk right after
+      pair=0 MFMAs (reusing dead `w0` VGPRs -> ZERO extra VGPRs!)."""
+    bid, tid, rt, blocks = c["bid"], c["tid"], c["rt"], c["blocks"]
+    t0, t1, s0, s1 = w0
+    rg0, rg1 = bid, bid + blocks
+    rg2, rg3 = bid + 2 * blocks, bid + 3 * blocks
+    p0 = uniform(fx.ptr_load(rt["u_off"] + u))
+    p1 = uniform(fx.ptr_load(rt["u_off"] + (u + 1)))
+
+    # Non-last full 16-token chunks (only executes for hot experts with > 16 picks!)
+    # Issue chunk 0's INTER (`xs`, fast MALL) BEFORE `w1` (slow HBM) so CDNA4's
+    # in-order VM_CNT lets pair=0 MFMAs start immediately while `w1` flies in HBM!
+    has_multi = (p0 + TILE_M) < p1
+    xs0 = _load_inter_tile_compact(c, p0, fx.min(fx.Int32(TILE_M), p1 - p0))
+    w1 = down_wloads(c, u, pair=1)
+    t2, t3, s2, s3 = w1
+
+    base = p0
+    xs_v = _inter_flat(xs0)
+    if has_multi:
+        # Chunk 0 uses already-issued `xs0`, subsequent non-last chunks load fresh `xs_c`
+        acc0 = fx.Vector.filled(4, 0.0, fx.Float32)
+        acc1 = fx.Vector.filled(4, 0.0, fx.Float32)
+        for i in range_constexpr(DN_STEPS):
+            lo, hi, sb = xs0[i]
+            xb = fx.Vector.from_elements(
+                [lo[d] for d in range(4)] + [hi[d] for d in range(4)], fx.Int32
+            )
+            sa0 = _code(s0[i // 2], (i % 2) * 2 + rg0 % 2)
+            sa1 = _code(s1[i // 2], (i % 2) * 2 + rg1 % 2)
+            acc0 = mfma_a4b8(t0[i], xb, acc0, sa0, sb)
+            acc1 = mfma_a4b8(t1[i], xb, acc1, sa1, sb)
+        sq_c = _down_reduce_pair_store(c, acc0, acc1, base, fx.Int32(TILE_M), 0)
+
+        acc2 = fx.Vector.filled(4, 0.0, fx.Float32)
+        acc3 = fx.Vector.filled(4, 0.0, fx.Float32)
+        for i in range_constexpr(DN_STEPS):
+            lo, hi, sb = xs0[i]
+            xb = fx.Vector.from_elements(
+                [lo[d] for d in range(4)] + [hi[d] for d in range(4)], fx.Int32
+            )
+            sa2 = _code(s2[i // 2], (i % 2) * 2 + rg2 % 2)
+            sa3 = _code(s3[i // 2], (i % 2) * 2 + rg3 % 2)
+            acc2 = mfma_a4b8(t2[i], xb, acc2, sa2, sb)
+            acc3 = mfma_a4b8(t3[i], xb, acc3, sa3, sb)
+        sq_c = _down_reduce_pair_store(
+            c, acc2, acc3, base, fx.Int32(TILE_M), 2, sq_in=sq_c
+        )
+        for off in range_constexpr(4):
+            sq_c = xred(sq_c, 1 << off, lambda a, b: a + b)
+        if (tid < ROWS * TILE_M) & (tid % ROWS == 0):
+            tt = tid // ROWS
+            pick = fx.ptr_load(rt["u_pick"] + (base + tt))
+            fx.ptr_store(sq_c, c["ssq_lds"] + pick)
+        base = base + TILE_M
+        while base + TILE_M < p1:
+            xs_c = _load_inter_tile_compact(c, base, fx.Int32(TILE_M))
+            acc0 = fx.Vector.filled(4, 0.0, fx.Float32)
+            acc1 = fx.Vector.filled(4, 0.0, fx.Float32)
+            for i in range_constexpr(DN_STEPS):
+                lo, hi, sb = xs_c[i]
+                xb = fx.Vector.from_elements(
+                    [lo[d] for d in range(4)] + [hi[d] for d in range(4)], fx.Int32
+                )
+                sa0 = _code(s0[i // 2], (i % 2) * 2 + rg0 % 2)
+                sa1 = _code(s1[i // 2], (i % 2) * 2 + rg1 % 2)
+                acc0 = mfma_a4b8(t0[i], xb, acc0, sa0, sb)
+                acc1 = mfma_a4b8(t1[i], xb, acc1, sa1, sb)
+            sq_c = _down_reduce_pair_store(c, acc0, acc1, base, fx.Int32(TILE_M), 0)
+
+            acc2 = fx.Vector.filled(4, 0.0, fx.Float32)
+            acc3 = fx.Vector.filled(4, 0.0, fx.Float32)
+            for i in range_constexpr(DN_STEPS):
+                lo, hi, sb = xs_c[i]
+                xb = fx.Vector.from_elements(
+                    [lo[d] for d in range(4)] + [hi[d] for d in range(4)], fx.Int32
+                )
+                sa2 = _code(s2[i // 2], (i % 2) * 2 + rg2 % 2)
+                sa3 = _code(s3[i // 2], (i % 2) * 2 + rg3 % 2)
+                acc2 = mfma_a4b8(t2[i], xb, acc2, sa2, sb)
+                acc3 = mfma_a4b8(t3[i], xb, acc3, sa3, sb)
+            sq_c = _down_reduce_pair_store(
+                c, acc2, acc3, base, fx.Int32(TILE_M), 2, sq_in=sq_c
+            )
+            for off in range_constexpr(4):
+                sq_c = xred(sq_c, 1 << off, lambda a, b: a + b)
+            if (tid < ROWS * TILE_M) & (tid % ROWS == 0):
+                tt = tid // ROWS
+                pick = fx.ptr_load(rt["u_pick"] + (base + tt))
+                fx.ptr_store(sq_c, c["ssq_lds"] + pick)
+            base = base + TILE_M
+        xs_v = _inter_flat(_load_inter_tile_compact(c, base, p1 - base))
+
+    # Final chunk `[base .. p1)` (1 <= m_rem <= 16); reuse `xs0` when single-chunk!
+    m_rem = p1 - base
+    xs = _inter_unflat(xs_v, DN_STEPS)
+    acc0 = fx.Vector.filled(4, 0.0, fx.Float32)
+    acc1 = fx.Vector.filled(4, 0.0, fx.Float32)
+    for i in range_constexpr(DN_STEPS):
+        lo, hi, sb = xs[i]
+        xb = fx.Vector.from_elements(
+            [lo[d] for d in range(4)] + [hi[d] for d in range(4)], fx.Int32
+        )
+        sa0 = _code(s0[i // 2], (i % 2) * 2 + rg0 % 2)
+        sa1 = _code(s1[i // 2], (i % 2) * 2 + rg1 % 2)
+        acc0 = mfma_a4b8(t0[i], xb, acc0, sa0, sb)
+        acc1 = mfma_a4b8(t1[i], xb, acc1, sa1, sb)
+
+    if const_expr(nxt_u is not None):
+        w_nxt = down_wloads(c, nxt_u, live=has_nxt, pair=0)
+    else:
+        w_nxt = w0
+
+    sq_tot = _down_reduce_pair_store(c, acc0, acc1, base, m_rem, 0)
+
+    acc2 = fx.Vector.filled(4, 0.0, fx.Float32)
+    acc3 = fx.Vector.filled(4, 0.0, fx.Float32)
+    for i in range_constexpr(DN_STEPS):
+        lo, hi, sb = xs[i]
+        xb = fx.Vector.from_elements(
+            [lo[d] for d in range(4)] + [hi[d] for d in range(4)], fx.Int32
+        )
+        sa2 = _code(s2[i // 2], (i % 2) * 2 + rg2 % 2)
+        sa3 = _code(s3[i // 2], (i % 2) * 2 + rg3 % 2)
+        acc2 = mfma_a4b8(t2[i], xb, acc2, sa2, sb)
+        acc3 = mfma_a4b8(t3[i], xb, acc3, sa3, sb)
+
+    sq_tot = _down_reduce_pair_store(c, acc2, acc3, base, m_rem, 2, sq_in=sq_tot)
+
+    for off in range_constexpr(4):
+        sq_tot = xred(sq_tot, 1 << off, lambda a, b: a + b)
+    if (tid < ROWS * TILE_M) & (tid % ROWS == 0):
+        tt = tid // ROWS
+        if tt < m_rem:
+            pick = fx.ptr_load(rt["u_pick"] + (base + tt))
+            fx.ptr_store(sq_tot, c["ssq_lds"] + pick)
+    return w_nxt
+
+
+@traced
+def _down_slots(c, nu, w0, fin, n_ut=None):
+    """`run_down`'s slots: exact 1.0x-`w2` per-expert compacted down in `y_pick`
+    mode with full `w2` pipelining, or per-slot pipelined down at S <= 16."""
     pairs_per_slot = down_per_cta(c["blocks"]) // 2
     y_pick = c.get("y_pick", False)
     u = fx.Int32(0)
     live = nu > 0
     if const_expr(y_pick and pairs_per_slot == 2):
-        # Fused 4-RG down: INTER read once per active tile, empty tiles skipped,
-        # and `fin()` runs after `_down_slots` (still hidden under enorm/wait_hs)
-        # to save 32 VGPRs inside the down loop.
         w_cur = w0
-        while u + 1 < nu:
-            w1 = down_wloads(c, u, pair=1)
-            down_slot_fused4(c, u, w_cur, w1)
-            w_cur = down_wloads(c, u + 1, pair=0)
+        last_u = nu - 1
+        while u < nu:
+            has_nxt = (u + 1) < nu
+            w_cur = down_expert_fused4_compact(
+                c, u, w_cur, nxt_u=fx.min(u + 1, last_u), has_nxt=has_nxt
+            )
             u = u + 1
-        if nu > 0:
-            w1 = down_wloads(c, u, pair=1)
-            down_slot_fused4(c, u, w_cur, w1)
         return fin()
     ops = (*w0, _load_inter_tile(c, fx.Int32(0), 0, live) if c["S"] <= TILE_M else ())
     if const_expr(pairs_per_slot == 1):
         while u + 1 < nu:
-            # slot u's INTER checked before the next slot's loads issue, so a
-            # re-poll queues behind nothing newer than slot u's loads
             ops = inter_ready(c, u, ops)
             nxt = down_loads(c, u + 1)
             down_slot(c, u, ops)
@@ -1016,13 +1573,9 @@ def _down_slots(c, nu, w0, fin):
 
 
 @traced
-def run_down(c, nu, w0, fin):
-    """All row groups of this CTA over every slot u = 0 .. nu - 1 (fused per
-    slot so INTER is read once and next pair/slot's w2 is in flight under 8
-    MFMAs; slot 0's w2 is `w0`, from `run_ug`); waits per slot on its INTER
-    (`inter_ready`) so early CTAs overlap with the ug tail; each pick's
-    partial sum of squares over the CTA's rows -> `SSQE[pick][CTA]`.
-    Returns `fin()`'s loads, issued under the last slot."""
+def run_down(c, nu, w0, fin, n_ut=None):
+    """All row groups of this CTA over every slot/tile; each pick's partial sum
+    of squares over the CTA's rows -> `SSQE[pick][CTA]`."""
     s, tid, bid, rt, local, sp, blocks = (
         c["S"],
         c["tid"],
@@ -1032,14 +1585,24 @@ def run_down(c, nu, w0, fin):
         c["s_pad"],
         c["blocks"],
     )
-    late = _down_slots(c, nu, w0, fin)
+    y_pick = c.get("y_pick", False)
+    late = _down_slots(c, nu, w0, fin, n_ut=n_ut)
     gpu.barrier()
+    if const_expr(y_pick):
+        tot_picks = uniform(fx.ptr_load(rt["u_off"] + nu))
+        for q in range_constexpr(-(-(s * TOPK) // THREADS)):
+            idx = tid + THREADS * q
+            if idx < tot_picks:
+                pick = fx.ptr_load(rt["u_pick"] + idx)
+                v = fx.ptr_load(c["ssq_lds"] + pick)
+                c["put"](c["ssqe"], pick * blocks + bid, v)
+        return late
     # every pick of a slot's tokens: its CTA partial -> SSQE
     for q in range_constexpr(-(-(local * sp) // THREADS)):
         jj = tid + THREADS * q
         u, tt = jj // sp, jj % sp
         if (jj < local * sp) & (u < nu) & (tt < s):
-            k = fx.ptr_load(rt["kof"] + (u * sp + tt))
+            k = kof_load(rt, u * sp + tt)
             if k >= 0:
                 v = fx.ptr_load(c["ssq_lds"] + (u * sp + tt))
                 c["put"](c["ssqe"], (tt * TOPK + k) * blocks + bid, v)
@@ -1077,7 +1640,7 @@ def stage_enorm(c):
             v = wave_sum(v)
             if lane == 0:
                 fx.ptr_store(v, red + wave)
-            gpu.barrier()
+            lds_barrier()
             if tid == 0:
                 tot = fx.ptr_load(red + 0)
                 for w in range_constexpr(1, blocks // 64):
@@ -1087,12 +1650,13 @@ def stage_enorm(c):
                     p,
                     hw_rsq(tot * fx.Float32(1.0 / H) + fx.Float32(c["eps"])),
                 )
-            gpu.barrier()
+            lds_barrier()
 
 
-def _combine_load_scs(c, r_en, p0, parts_per_pass, half_thr):
+def _combine_load_scs(c, r_en, p0, parts_per_pass, half_thr, t0=0):
     """Issue `enorm` scale loads for `parts_per_pass` row-group parts starting
-    at `p0` (out of range, so not read, for another rank's picks)."""
+    at `p0` over tokens starting at `t0` (out of range, so not read, for
+    another rank's picks)."""
     tid, bid, rt, local, blocks = (
         c["tid"],
         c["bid"],
@@ -1104,27 +1668,21 @@ def _combine_load_scs(c, r_en, p0, parts_per_pass, half_thr):
     tc = fx.min(tid, parts_per_pass * half_thr - 1)
     part = p0 + tc // half_thr
     rem = tc % half_thr
-    t, rp = rem // (ROWS // 2), rem % (ROWS // 2)
+    t, rp = t0 + rem // (ROWS // 2), rem % (ROWS // 2)
     rgd = bid + blocks * part
     scs = []
     for k in range_constexpr(TOPK):
         le = fx.ptr_load(rt["route"] + (t * 2 * TOPK + k)) - c["rank"] * local
         mine = act & (le >= 0) & (le < local)
-        scs.append(
-            [
-                fx.Float32(
-                    bo.buffer_load(
-                        r_en,
-                        mine.select(
-                            le * H + rgd * ROWS + 2 * rp + d, fx.Int32(0x1FFFFFFF)
-                        ),
-                        vec_width=1,
-                        dtype=T.f32,
-                    )
-                )
-                for d in range(2)
-            ]
+        sv = fx.Vector(
+            bo.buffer_load(
+                r_en,
+                mine.select(le * H + rgd * ROWS + 2 * rp, fx.Int32(0x1FFFFFFE)),
+                vec_width=2,
+                dtype=T.f32,
+            )
         )
+        scs.append([sv[0], sv[1]])
     return act, part, t, rp, rgd, scs
 
 
@@ -1133,7 +1691,7 @@ def stage_combine(c):
     """The CTA's rows (2 row groups at 256 CUs, 4 at 128 CUs): bf16(y rstd
     scale_e) x the route weight, summed over each token's local picks in top-k
     order -> bf16 partials -> every rank's AR3 (zeros for a token with no local
-    pick)."""
+    pick). Supports S > 64 (e.g., S=72/112) via 64-token passes."""
     s, tid, rt, local, sp, blocks = (
         c["S"],
         c["tid"],
@@ -1145,15 +1703,18 @@ def stage_combine(c):
     a = c["args"]
     y_pick = c.get("y_pick", False)
     down_per = down_per_cta(blocks)
-    half_thr = (ROWS // 2) * s
-    parts_per_pass = (
+    t_chunk = min(s, THREADS // (ROWS // 2))
+    first_half_thr = (ROWS // 2) * min(t_chunk, s)
+    first_ppp = (
         down_per
-        if down_per * half_thr <= THREADS
-        else (2 if 2 * half_thr <= THREADS else 1)
+        if down_per * first_half_thr <= THREADS
+        else (2 if 2 * first_half_thr <= THREADS else 1)
     )
     r_en = rsrc(a["enorm"], local * H * 4)
     # pass 0's norm scales in flight before the RSTD poll
-    act, part, t, rp, rgd, scs = _combine_load_scs(c, r_en, 0, parts_per_pass, half_thr)
+    act, part, t, rp, rgd, scs = _combine_load_scs(
+        c, r_en, 0, first_ppp, first_half_thr, t0=0
+    )
     # every local pick's rstd -> LDS
     for q in range_constexpr(-(-(s * TOPK) // THREADS)):
         idx = tid + THREADS * q
@@ -1164,33 +1725,44 @@ def stage_combine(c):
                 r = c["poll"]([(c["rstd"], idx, 1)])[0][0]
                 fx.ptr_store(r.bitcast(fx.Float32), c["rstd_lds"] + idx)
     gpu.barrier()
-    for p0 in range_constexpr(0, down_per, parts_per_pass):
-        if const_expr(p0 > 0):
-            act, part, t, rp, rgd, scs = _combine_load_scs(
-                c, r_en, p0, parts_per_pass, half_thr
-            )
-        if act:
-            acc = [fx.Float32(0.0), fx.Float32(0.0)]
-            for k in range_constexpr(TOPK):
-                le = fx.ptr_load(rt["route"] + (t * 2 * TOPK + k)) - c["rank"] * local
-                loc = (le >= 0) & (le < local)
-                if loc:
-                    r = fx.ptr_load(c["rstd_lds"] + (t * TOPK + k))
-                    wt = pick_weight(c, t, k)
-                    if const_expr(y_pick):
-                        yw = fx.ptr_load(
-                            c["y_lds"]
-                            + (((k * down_per + part) * s + t) * (ROWS // 2) + rp)
-                        )
-                    else:
-                        u = fx.ptr_load(rt["flag"] + le)
-                        yw = fx.ptr_load(
-                            c["y_lds"]
-                            + (((u * down_per + part) * (ROWS // 2) + rp) * sp + t)
-                        )
-                    ys = bf2_f32(yw)
-                    for d in range_constexpr(2):
-                        acc[d] = acc[d] + bf16_round(ys[d] * r * scs[k][d]) * wt
-            v0, v1 = bf16_round(acc[0]), bf16_round(acc[1])
-            AR.push(c, "ar3", t, rgd * ROWS + 2 * rp, [v0, v1])
-        gpu.barrier()
+    for t0 in range_constexpr(0, s, t_chunk):
+        t_cnt = min(t_chunk, s - t0)
+        half_thr = (ROWS // 2) * t_cnt
+        parts_per_pass = (
+            down_per
+            if down_per * half_thr <= THREADS
+            else (2 if 2 * half_thr <= THREADS else 1)
+        )
+        for p0 in range_constexpr(0, down_per, parts_per_pass):
+            if const_expr(t0 > 0 or p0 > 0):
+                act, part, t, rp, rgd, scs = _combine_load_scs(
+                    c, r_en, p0, parts_per_pass, half_thr, t0=t0
+                )
+            if act:
+                acc = [fx.Float32(0.0), fx.Float32(0.0)]
+                for k in range_constexpr(TOPK):
+                    le = fx.ptr_load(rt["route"] + (t * 2 * TOPK + k)) - c["rank"] * local
+                    loc = (le >= 0) & (le < local)
+                    if loc:
+                        r = fx.ptr_load(c["rstd_lds"] + (t * TOPK + k))
+                        wt = pick_weight(c, t, k)
+                        if const_expr(y_pick):
+                            yw = fx.ptr_load(
+                                c["y_lds"]
+                                + (((k * down_per + part) * s + t) * (ROWS // 2) + rp)
+                            )
+                        else:
+                            u = fx.ptr_load(rt["flag"] + le)
+                            yw = fx.ptr_load(
+                                c["y_lds"]
+                                + (((u * down_per + part) * (ROWS // 2) + rp) * sp + t)
+                            )
+                        ys = bf2_f32(yw)
+                        for d in range_constexpr(2):
+                            acc[d] = acc[d] + bf16_round(ys[d] * r * scs[k][d]) * wt
+                v0, v1 = bf16_round(acc[0]), bf16_round(acc[1])
+                AR.push(c, "ar3", t, rgd * ROWS + 2 * rp, [v0, v1])
+            if const_expr(y_pick):
+                sched_barrier()
+            else:
+                gpu.barrier()

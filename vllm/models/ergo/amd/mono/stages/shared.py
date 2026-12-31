@@ -17,6 +17,7 @@ from vllm.models.ergo.amd.mono.ops import (
     CM_DEV,
     bf16_pair,
     bf16_round,
+    lds_barrier,
     mfma_bf16,
     rsrc,
     traced,
@@ -78,43 +79,153 @@ def stage_up_folded(c, cta_idx):
                 for tm in range(len(accs0))
             ]
         else:
-            # Stream 4 K-quarters (2048 each, 32 VGPRs) into a single
-            # accumulator set to avoid 128+ VGPR live ranges and VM_CNT stalls.
+            # Coalesced XBUF -> idle `xq_lds` (64.25 KiB per 16-token tile of
+            # K-quarter 2048): eliminates 4x strided CM_DEV cache-line blowup!
             q_k = H // 4
-            accs = None
-            for qp in range_constexpr(4):
-                cur = _wloads(c, "w_su", si, rg * ROWS, q_k, ldk=H, k0=qp * q_k)
-                cur_bf = _bf(c, "w_su", cur)
-                accs = gemv.mfmas_global_tiles(
-                    lane,
-                    wave,
-                    c["xbuf"],
-                    H,
-                    qp * q_k,
-                    q_k,
-                    s,
-                    cur_bf,
-                    init_accs=accs,
-                )
-        for tm in range_constexpr(len(accs)):
-            fx.ptr_store(accs[tm], red + (wave * 64 + lane) * 4)
-            gpu.barrier()
-            t_cnt = min(L.TILE_M, s - tm * L.TILE_M)
-            if tid < (ROWS // 2) * t_cnt:
-                rp, ti = tid % (ROWS // 2), tid // (ROWS // 2)
-                t = tm * L.TILE_M + ti
-                vs = []
-                for d in range_constexpr(2):
-                    v = bf16_round(row_sum(red, 2 * rp + d, ti))
-                    v = fx.max(v, fx.Float32(0.0))
-                    vs.append(v * v)
-                bo.buffer_store(
-                    bf16_pair(vs[0], vs[1]).bitcast(fx.Int32),
-                    rsrc(c["hs"]),
-                    (t * si + rg * ROWS + 2 * rp) // 2,
-                    cache_modifier=CM_DEV,
-                )
-            gpu.barrier()
+            nt = L.ntiles(s)
+            accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(nt)]
+            if const_expr(c.get("y_pick", False)):
+                xrow = q_k + gemv.LDS_PAD
+                xl = c["xq_lds"]
+                t_chunk = 32
+                cur = _wloads(c, "w_su", si, rg * ROWS, q_k, ldk=H, k0=0)
+                for qp in range_constexpr(4):
+                    cur_bf = _bf(c, "w_su", cur)
+                    for t0 in range_constexpr(0, s, t_chunk):
+                        c_cnt = min(t_chunk, s - t0)
+                        gemv.rows_to_lds(
+                            tid,
+                            c["xbuf"],
+                            q_k,
+                            c_cnt,
+                            xl,
+                            xrow,
+                            cm=CM_DEV,
+                            ldk=H,
+                            k0=qp * q_k,
+                            t0=t0,
+                            nbytes=s * H * 2,
+                            batch=4,
+                            lds_only=True,
+                        )
+                        if const_expr(qp + 1 < 4 and t0 == 0):
+                            nxt_w = _wloads(
+                                c, "w_su", si, rg * ROWS, q_k, ldk=H, k0=(qp + 1) * q_k
+                            )
+                        for sub_t in range_constexpr(
+                            (c_cnt + L.TILE_M - 1) // L.TILE_M
+                        ):
+                            tm = t0 // L.TILE_M + sub_t
+                            t_cnt = min(L.TILE_M, c_cnt - sub_t * L.TILE_M)
+                            accs[tm] = gemv.mfmas(
+                                lane,
+                                wave,
+                                xl + (sub_t * L.TILE_M * xrow) // 2,
+                                xrow,
+                                q_k,
+                                t_cnt,
+                                cur_bf,
+                                init_acc=accs[tm],
+                            )
+                        lds_barrier()
+                    if const_expr(qp + 1 < 4):
+                        cur = nxt_w
+            else:
+                accs = None
+                for qp in range_constexpr(4):
+                    cur = _wloads(c, "w_su", si, rg * ROWS, q_k, ldk=H, k0=qp * q_k)
+                    cur_bf = _bf(c, "w_su", cur)
+                    accs = gemv.mfmas_global_tiles(
+                        lane,
+                        wave,
+                        c["xbuf"],
+                        H,
+                        qp * q_k,
+                        q_k,
+                        s,
+                        cur_bf,
+                        init_accs=accs,
+                    )
+        if const_expr(c.get("y_pick", False) and len(accs) >= 2):
+            red1 = c["shdn_red1"]
+            for tm0 in range_constexpr(0, len(accs), 2):
+                if const_expr(tm0 + 1 < len(accs)):
+                    fx.ptr_store(accs[tm0], red + (wave * 64 + lane) * 4)
+                    fx.ptr_store(accs[tm0 + 1], red1 + (wave * 64 + lane) * 4)
+                    lds_barrier()
+                    tc0 = min(L.TILE_M, s - tm0 * L.TILE_M)
+                    tc1 = min(L.TILE_M, s - (tm0 + 1) * L.TILE_M)
+                    n0 = (ROWS // 2) * tc0
+                    n1 = (ROWS // 2) * tc1
+                    if tid < n0:
+                        rp, ti = tid % (ROWS // 2), tid // (ROWS // 2)
+                        t = tm0 * L.TILE_M + ti
+                        vs = []
+                        for d in range_constexpr(2):
+                            v = bf16_round(row_sum(red, 2 * rp + d, ti))
+                            v = fx.max(v, fx.Float32(0.0))
+                            vs.append(v * v)
+                        bo.buffer_store(
+                            bf16_pair(vs[0], vs[1]).bitcast(fx.Int32),
+                            rsrc(c["hs"]),
+                            (t * si + rg * ROWS + 2 * rp) // 2,
+                            cache_modifier=CM_DEV,
+                        )
+                    if (tid >= n0) & (tid < n0 + n1):
+                        rem = tid - n0
+                        rp, ti = rem % (ROWS // 2), rem // (ROWS // 2)
+                        t = (tm0 + 1) * L.TILE_M + ti
+                        vs = []
+                        for d in range_constexpr(2):
+                            v = bf16_round(row_sum(red1, 2 * rp + d, ti))
+                            v = fx.max(v, fx.Float32(0.0))
+                            vs.append(v * v)
+                        bo.buffer_store(
+                            bf16_pair(vs[0], vs[1]).bitcast(fx.Int32),
+                            rsrc(c["hs"]),
+                            (t * si + rg * ROWS + 2 * rp) // 2,
+                            cache_modifier=CM_DEV,
+                        )
+                    lds_barrier()
+                else:
+                    fx.ptr_store(accs[tm0], red + (wave * 64 + lane) * 4)
+                    lds_barrier()
+                    t_cnt = min(L.TILE_M, s - tm0 * L.TILE_M)
+                    if tid < (ROWS // 2) * t_cnt:
+                        rp, ti = tid % (ROWS // 2), tid // (ROWS // 2)
+                        t = tm0 * L.TILE_M + ti
+                        vs = []
+                        for d in range_constexpr(2):
+                            v = bf16_round(row_sum(red, 2 * rp + d, ti))
+                            v = fx.max(v, fx.Float32(0.0))
+                            vs.append(v * v)
+                        bo.buffer_store(
+                            bf16_pair(vs[0], vs[1]).bitcast(fx.Int32),
+                            rsrc(c["hs"]),
+                            (t * si + rg * ROWS + 2 * rp) // 2,
+                            cache_modifier=CM_DEV,
+                        )
+                    lds_barrier()
+        else:
+            for tm in range_constexpr(len(accs)):
+                fx.ptr_store(accs[tm], red + (wave * 64 + lane) * 4)
+                lds_barrier()
+                t_cnt = min(L.TILE_M, s - tm * L.TILE_M)
+                if tid < (ROWS // 2) * t_cnt:
+                    rp, ti = tid % (ROWS // 2), tid // (ROWS // 2)
+                    t = tm * L.TILE_M + ti
+                    vs = []
+                    for d in range_constexpr(2):
+                        v = bf16_round(row_sum(red, 2 * rp + d, ti))
+                        v = fx.max(v, fx.Float32(0.0))
+                        vs.append(v * v)
+                    bo.buffer_store(
+                        bf16_pair(vs[0], vs[1]).bitcast(fx.Int32),
+                        rsrc(c["hs"]),
+                        (t * si + rg * ROWS + 2 * rp) // 2,
+                        cache_modifier=CM_DEV,
+                    )
+                lds_barrier()
         CP.publish(c, "hsf", rg)
         gpu.barrier()
 
@@ -237,7 +348,9 @@ def _wloads(c, name, rows, row0, k, ldk=None, k0=0):
     w = c["args"][name]
     if c["mx"][name]:
         return gemv.loads_mx(c["lane"], c["wave"], w, rows, row0, k, ldk=ldk, k0=k0)
-    return gemv.loads(c["lane"], c["wave"], w, row0, k, ldk=ldk, k0=k0)
+    return gemv.loads(
+        c["lane"], c["wave"], w, row0, k, nt=c.get("weight_nt", True), ldk=ldk, k0=k0
+    )
 
 
 def _bf(c, name, ops):
@@ -257,9 +370,11 @@ def wait_hs(c):
 
 
 @traced
-def stage_down_pair(c, rg0, rg1, dops):
-    """Both shared-down row groups (rg0, rg1) on ONE read of HS -> bf16
-    partials -> every rank's AR2 (dual red buffer at s <= 16)."""
+def stage_down_pair(c, rg0, rg1, dops, nxt_rgs=None):
+    """Both shared-down row groups (rg0, rg1) on ONE batched read of HS -> bf16
+    partials -> every rank's AR2. If `nxt_rgs=(n0, n1)` is given, prefetches
+    the next pair's `w_sd` RIGHT AFTER the `hs` MFMAs (so `nxt` never stalls
+    `hs` loads in `VM_CNT`, while flying 100% under the LDS reduction!)."""
     s, tid, lane, wave, red, si = (
         c["S"],
         c["tid"],
@@ -279,17 +394,21 @@ def stage_down_pair(c, rg0, rg1, dops):
         for q in range_constexpr(4):
             w0 = dops[0][i][q].bitcast(fx.BFloat16)
             w1 = dops[1][i][q].bitcast(fx.BFloat16)
-            for tm in range_constexpr(nt):
-                t = fx.min(tm * L.TILE_M + lane % ROWS, s - 1)
-                xb = fx.Vector(
+            xbs = [
+                fx.Vector(
                     bo.buffer_load(
                         r_x,
-                        (t * si + kk + 32 * q) // 2,
+                        (fx.min(tm * L.TILE_M + lane % ROWS, s - 1) * si + kk + 32 * q)
+                        // 2,
                         vec_width=4,
                         dtype=T.i32,
                         cache_modifier=CM_DEV,
                     )
                 )
+                for tm in range_constexpr(nt)
+            ]
+            for tm in range_constexpr(nt):
+                xb = xbs[tm]
                 if const_expr(gemv.const_live(per, n)):
                     live = wave + WAVES * i < n
                     xb = fx.Vector.from_elements(
@@ -298,11 +417,16 @@ def stage_down_pair(c, rg0, rg1, dops):
                 xbf = xb.bitcast(fx.BFloat16)
                 accs[tm][0] = mfma_bf16(w0, xbf, accs[tm][0])
                 accs[tm][1] = mfma_bf16(w1, xbf, accs[tm][1])
+    nxt_ops = (
+        [down_loads(c, nxt_rgs[0]), down_loads(c, nxt_rgs[1])]
+        if const_expr(nxt_rgs is not None)
+        else None
+    )
     red_stride = WAVES * 64 * 4
     if const_expr(s <= L.TILE_M):
         fx.ptr_store(accs[0][0], red + (wave * 64 + lane) * 4)
         fx.ptr_store(accs[0][1], red + (red_stride + (wave * 64 + lane) * 4))
-        gpu.barrier()
+        lds_barrier()
         half_thr = s * (ROWS // 2)
         if tid < 2 * half_thr:
             j = tid // half_thr
@@ -313,19 +437,185 @@ def stage_down_pair(c, rg0, rg1, dops):
             v0 = bf16_round(row_sum(rptr, 2 * rp, i))
             v1 = bf16_round(row_sum(rptr, 2 * rp + 1, i))
             AR.push(c, "ar2", i, rgd * ROWS + 2 * rp, [v0, v1])
-        gpu.barrier()
-        return
+        lds_barrier()
+        return nxt_ops
     for tm in range_constexpr(nt):
         t_cnt = min(L.TILE_M, s - tm * L.TILE_M)
         for j, rgd in ((0, rg0), (1, rg1)):
             fx.ptr_store(accs[tm][j], red + (wave * 64 + lane) * 4)
-            gpu.barrier()
+            lds_barrier()
             if tid < t_cnt * (ROWS // 2):
                 i, rp = tid // (ROWS // 2), tid % (ROWS // 2)
                 v0 = bf16_round(row_sum(red, 2 * rp, i))
                 v1 = bf16_round(row_sum(red, 2 * rp + 1, i))
                 AR.push(c, "ar2", tm * L.TILE_M + i, rgd * ROWS + 2 * rp, [v0, v1])
-            gpu.barrier()
+            lds_barrier()
+    return nxt_ops
+
+
+@traced
+def run_down_folded64(c, cta_idx, dops):
+    """All 8 shared-down row groups of CTA `cta_idx` in 64-CTA early-AR2 mode.
+    For S > 16 (`y_pick`), copies `hs` coalesced into idle `xq_lds` (64 tokens
+    = 129 KiB <= 132.25 KiB!) so ALL 8 row groups read `hs` from on-chip LDS
+    (32x less MALL traffic, 0 VM_CNT stall, 8x fewer VGPRs!)."""
+    s, tid, lane, wave, red, si = (
+        c["S"],
+        c["tid"],
+        c["lane"],
+        c["wave"],
+        c["red"],
+        c["si"],
+    )
+    if const_expr(c.get("y_pick", False) and si == 1024):
+        xrow = si + gemv.LDS_PAD
+        per, n = gemv.chunks(si)
+        g = lane // ROWS
+        # Exact 1.0x `w_sd` (4 row groups held across t0 chunks, 64 VGPRs) +
+        # 56-token `ShDnLds` with dual-red (`red` + `shdn_red1`, 2x fewer barriers)!
+        xl = c["shdn_hs"]
+        red1 = c["shdn_red1"]
+        t_chunk = 56
+        blk0 = dops
+        for p_blk in range_constexpr(0, 8, 4):
+            w0_bf = [_bf(c, "w_sd", blk0[0]), _bf(c, "w_sd", blk0[1])]
+            for t0 in range_constexpr(0, s, t_chunk):
+                c_cnt = min(t_chunk, s - t0)
+                if const_expr(p_blk == 0 or s > t_chunk):
+                    gemv.rows_to_lds(
+                        tid,
+                        c["hs"],
+                        si,
+                        c_cnt,
+                        xl,
+                        xrow,
+                        cm=CM_DEV,
+                        t0=t0,
+                        nbytes=s * si * 2,
+                        batch=4,
+                        lds_only=True,
+                    )
+                if const_expr(t0 == 0):
+                    blk1 = [
+                        down_loads(c, cta_idx + 64 * (p_blk + 2)),
+                        down_loads(c, cta_idx + 64 * (p_blk + 3)),
+                    ]
+                for tm in range_constexpr((c_cnt + L.TILE_M - 1) // L.TILE_M):
+                    t_cnt = min(L.TILE_M, c_cnt - tm * L.TILE_M)
+                    tl = tm * L.TILE_M + fx.min(lane % ROWS, t_cnt - 1)
+                    acc0 = fx.Vector.filled(4, 0.0, fx.Float32)
+                    acc1 = fx.Vector.filled(4, 0.0, fx.Float32)
+                    for i in range_constexpr(per):
+                        kk = fx.min(wave + WAVES * i, n - 1) * gemv.KCH + g * 8
+                        for q in range_constexpr(4):
+                            xb = fx.Vector(
+                                fx.ptr_load(
+                                    xl + (tl * xrow + kk + 32 * q) // 2,
+                                    result_type=fx.Vector.make_type(4, fx.Int32),
+                                )
+                            )
+                            xbf = xb.bitcast(fx.BFloat16)
+                            acc0 = mfma_bf16(
+                                w0_bf[0][i][q].bitcast(fx.BFloat16), xbf, acc0
+                            )
+                            acc1 = mfma_bf16(
+                                w0_bf[1][i][q].bitcast(fx.BFloat16), xbf, acc1
+                            )
+                    fx.ptr_store(acc0, red + (wave * 64 + lane) * 4)
+                    fx.ptr_store(acc1, red1 + (wave * 64 + lane) * 4)
+                    lds_barrier()
+                    half_thr = t_cnt * (ROWS // 2)
+                    if tid < half_thr:
+                        i_t, rp = tid // (ROWS // 2), tid % (ROWS // 2)
+                        rgd = cta_idx + 64 * p_blk
+                        v0 = bf16_round(row_sum(red, 2 * rp, i_t))
+                        v1 = bf16_round(row_sum(red, 2 * rp + 1, i_t))
+                        AR.push(
+                            c,
+                            "ar2",
+                            t0 + tm * L.TILE_M + i_t,
+                            rgd * ROWS + 2 * rp,
+                            [v0, v1],
+                        )
+                    if (tid >= half_thr) & (tid < 2 * half_thr):
+                        rem = tid - half_thr
+                        i_t, rp = rem // (ROWS // 2), rem % (ROWS // 2)
+                        rgd = cta_idx + 64 * (p_blk + 1)
+                        v0 = bf16_round(row_sum(red1, 2 * rp, i_t))
+                        v1 = bf16_round(row_sum(red1, 2 * rp + 1, i_t))
+                        AR.push(
+                            c,
+                            "ar2",
+                            t0 + tm * L.TILE_M + i_t,
+                            rgd * ROWS + 2 * rp,
+                            [v0, v1],
+                        )
+                    lds_barrier()
+                if const_expr(t0 == 0):
+                    w1_bf = [_bf(c, "w_sd", blk1[0]), _bf(c, "w_sd", blk1[1])]
+                if const_expr(p_blk == 0 and t0 + t_chunk >= s):
+                    nxt_blk0 = [
+                        down_loads(c, cta_idx + 64 * 4),
+                        down_loads(c, cta_idx + 64 * 5),
+                    ]
+                for tm in range_constexpr((c_cnt + L.TILE_M - 1) // L.TILE_M):
+                    t_cnt = min(L.TILE_M, c_cnt - tm * L.TILE_M)
+                    tl = tm * L.TILE_M + fx.min(lane % ROWS, t_cnt - 1)
+                    acc0 = fx.Vector.filled(4, 0.0, fx.Float32)
+                    acc1 = fx.Vector.filled(4, 0.0, fx.Float32)
+                    for i in range_constexpr(per):
+                        kk = fx.min(wave + WAVES * i, n - 1) * gemv.KCH + g * 8
+                        for q in range_constexpr(4):
+                            xb = fx.Vector(
+                                fx.ptr_load(
+                                    xl + (tl * xrow + kk + 32 * q) // 2,
+                                    result_type=fx.Vector.make_type(4, fx.Int32),
+                                )
+                            )
+                            xbf = xb.bitcast(fx.BFloat16)
+                            acc0 = mfma_bf16(
+                                w1_bf[0][i][q].bitcast(fx.BFloat16), xbf, acc0
+                            )
+                            acc1 = mfma_bf16(
+                                w1_bf[1][i][q].bitcast(fx.BFloat16), xbf, acc1
+                            )
+                    fx.ptr_store(acc0, red + (wave * 64 + lane) * 4)
+                    fx.ptr_store(acc1, red1 + (wave * 64 + lane) * 4)
+                    lds_barrier()
+                    half_thr = t_cnt * (ROWS // 2)
+                    if tid < half_thr:
+                        i_t, rp = tid // (ROWS // 2), tid % (ROWS // 2)
+                        rgd = cta_idx + 64 * (p_blk + 2)
+                        v0 = bf16_round(row_sum(red, 2 * rp, i_t))
+                        v1 = bf16_round(row_sum(red, 2 * rp + 1, i_t))
+                        AR.push(
+                            c,
+                            "ar2",
+                            t0 + tm * L.TILE_M + i_t,
+                            rgd * ROWS + 2 * rp,
+                            [v0, v1],
+                        )
+                    if (tid >= half_thr) & (tid < 2 * half_thr):
+                        rem = tid - half_thr
+                        i_t, rp = rem // (ROWS // 2), rem % (ROWS // 2)
+                        rgd = cta_idx + 64 * (p_blk + 3)
+                        v0 = bf16_round(row_sum(red1, 2 * rp, i_t))
+                        v1 = bf16_round(row_sum(red1, 2 * rp + 1, i_t))
+                        AR.push(
+                            c,
+                            "ar2",
+                            t0 + tm * L.TILE_M + i_t,
+                            rgd * ROWS + 2 * rp,
+                            [v0, v1],
+                        )
+                    lds_barrier()
+            if const_expr(p_blk == 0):
+                blk0 = nxt_blk0
+        return
+    cur = dops
+    for p in range_constexpr(0, 8, 2):
+        nxt_rgs = (cta_idx + 64 * (p + 2), cta_idx + 64 * (p + 3)) if const_expr(p + 2 < 8) else None
+        cur = stage_down_pair(c, cta_idx + 64 * p, cta_idx + 64 * (p + 1), cur, nxt_rgs=nxt_rgs)
 
 
 @traced

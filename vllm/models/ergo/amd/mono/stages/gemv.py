@@ -25,6 +25,7 @@ from vllm.models.ergo.amd.mono.base import THREADS, WAVES
 from vllm.models.ergo.amd.mono.ops import (
     CM_DEV,
     CM_NT,
+    lds_barrier,
     mfma_bf16,
     rsrc,
     traced,
@@ -84,13 +85,13 @@ def loads(lane, wave, w, row0, k, nt=True, ldk=None, k0=0, packed=False):
     return out
 
 
-def mfmas(lane, wave, xl, xrow, k, s, ops):
+def mfmas(lane, wave, xl, xrow, k, s, ops, init_acc=None):
     """`loads`' operands against token rows 0 .. s - 1 of the LDS rows `xl`
     (`xrow` bf16 a row) -> this wave's 16x16 accumulator."""
     per, n = chunks(k)
     g = lane // ROWS
     t = fx.min(lane % ROWS, s - 1)
-    acc = fx.Vector.filled(4, 0.0, fx.Float32)
+    acc = fx.Vector.filled(4, 0.0, fx.Float32) if init_acc is None else init_acc
     for i in range_constexpr(per):
         ch = wave + WAVES * i
         live = ch < n
@@ -118,27 +119,75 @@ def const_live(per, n):
 
 
 @traced
-def rows_to_lds(tid, src, k, s, xl, xrow, cm=0, ldk=None, k0=0):
-    """Columns k0 .. k0 + k of token rows 0 .. s - 1 of the bf16 [s, ldk] at
-    `src` -> LDS (`xrow` a row), 16 B a lane."""
+def rows_to_lds(
+    tid,
+    src,
+    k,
+    s,
+    xl,
+    xrow,
+    cm=0,
+    ldk=None,
+    k0=0,
+    t0=0,
+    nbytes=None,
+    batch=2,
+    lds_only=False,
+    max_t=None,
+):
+    """Columns k0 .. k0 + k of token rows t0 .. t0 + s - 1 of the bf16 [*, ldk]
+    at `src` -> LDS (`xrow` a row), 16 B a lane."""
     ldk = k if ldk is None else ldk
     words = s * k // 8
-    for i in range_constexpr((words + THREADS - 1) // THREADS):
-        e = fx.min(tid + THREADS * i, words - 1)
-        t = e // (k // 8)
-        kk = e % (k // 8) * 8
-        v = fx.Vector(
-            bo.buffer_load(
-                rsrc(src),
-                (t * ldk + k0 + kk) // 2,
-                vec_width=4,
-                dtype=T.i32,
-                cache_modifier=cm,
+    r_src = rsrc(src, nbytes)
+    rounds = (words + THREADS - 1) // THREADS
+    if fx.const_expr(batch <= 1):
+        for i in range_constexpr(rounds):
+            e = fx.min(tid + THREADS * i, words - 1)
+            t = e // (k // 8)
+            kk = (e % (k // 8)) * 8
+            tg = fx.min(t0 + t, max_t - 1) if fx.const_expr(max_t is not None) else (t0 + t)
+            v = fx.Vector(
+                bo.buffer_load(
+                    r_src,
+                    (tg * ldk + k0 + kk) // 2,
+                    vec_width=4,
+                    dtype=T.i32,
+                    cache_modifier=cm,
+                )
             )
-        )
-        if tid + THREADS * i < words:
-            fx.ptr_store(v, xl + (t * xrow + kk) // 2)
-    gpu.barrier()
+            if tid + THREADS * i < words:
+                fx.ptr_store(v, xl + (t * xrow + kk) // 2)
+    else:
+        for b0 in range_constexpr(0, rounds, batch):
+            b1 = min(b0 + batch, rounds)
+            got = []
+            for i in range_constexpr(b0, b1):
+                e = fx.min(tid + THREADS * i, words - 1)
+                t = e // (k // 8)
+                kk = (e % (k // 8)) * 8
+                tg = fx.min(t0 + t, max_t - 1) if fx.const_expr(max_t is not None) else (t0 + t)
+                got.append(
+                    fx.Vector(
+                        bo.buffer_load(
+                            r_src,
+                            (tg * ldk + k0 + kk) // 2,
+                            vec_width=4,
+                            dtype=T.i32,
+                            cache_modifier=cm,
+                        )
+                    )
+                )
+            for idx, i in enumerate(range(b0, b1)):
+                e = fx.min(tid + THREADS * i, words - 1)
+                t = e // (k // 8)
+                kk = (e % (k // 8)) * 8
+                if tid + THREADS * i < words:
+                    fx.ptr_store(got[idx], xl + (t * xrow + kk) // 2)
+    if fx.const_expr(lds_only):
+        lds_barrier()
+    else:
+        gpu.barrier()
 
 
 def mfmas_global(lane, wave, x, ldk, k0, k, s, ops):
@@ -200,17 +249,23 @@ def mfmas_global_tiles(lane, wave, x, ldk, k0, k, s, ops, init_accs=None):
         kk = fx.min(wave + WAVES * i, n - 1) * KCH + g * 8
         for q in range_constexpr(4):
             w_bf = ops[i][q].bitcast(fx.BFloat16)
-            for tm in range_constexpr(nt):
-                t = fx.min(tm * ROWS + lane % ROWS, s - 1)
-                xb = fx.Vector(
+            # Batch all `nt` activation loads before MFMAs so MALL latency
+            # overlaps across tiles instead of serializing per tile!
+            xbs = [
+                fx.Vector(
                     bo.buffer_load(
                         r_x,
-                        (t * ldk + k0 + kk + 32 * q) // 2,
+                        (fx.min(tm * ROWS + lane % ROWS, s - 1) * ldk + k0 + kk + 32 * q)
+                        // 2,
                         vec_width=4,
                         dtype=T.i32,
                         cache_modifier=CM_DEV,
                     )
                 )
+                for tm in range_constexpr(nt)
+            ]
+            for tm in range_constexpr(nt):
+                xb = xbs[tm]
                 if const_live(per, n):
                     xb = fx.Vector.from_elements(
                         [live.select(xb[d], fx.Int32(0)) for d in range(4)], fx.Int32
