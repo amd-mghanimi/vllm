@@ -62,17 +62,42 @@ def stage_up_folded(c, cta_idx):
     ng = up_groups(c["tp"]) // uctas
     for g_idx in range_constexpr(ng):
         rg = cta_idx + g_idx * uctas
-        ops0 = _wloads(c, "w_su", si, rg * ROWS, UP_K, ldk=H, k0=0)
-        ops1 = _wloads(c, "w_su", si, rg * ROWS, UP_K, ldk=H, k0=UP_K)
-        ops0 = _bf(c, "w_su", ops0)
-        accs0 = gemv.mfmas_global_tiles(lane, wave, c["xbuf"], H, 0, UP_K, s, ops0)
-        ops1 = _bf(c, "w_su", ops1)
-        accs1 = gemv.mfmas_global_tiles(lane, wave, c["xbuf"], H, UP_K, UP_K, s, ops1)
-        for tm in range_constexpr(len(accs0)):
-            acc = fx.Vector.from_elements(
-                [accs0[tm][d] + accs1[tm][d] for d in range(4)], fx.Float32
+        if const_expr(s <= L.TILE_M):
+            ops0 = _wloads(c, "w_su", si, rg * ROWS, UP_K, ldk=H, k0=0)
+            ops1 = _wloads(c, "w_su", si, rg * ROWS, UP_K, ldk=H, k0=UP_K)
+            ops0 = _bf(c, "w_su", ops0)
+            accs0 = gemv.mfmas_global_tiles(lane, wave, c["xbuf"], H, 0, UP_K, s, ops0)
+            ops1 = _bf(c, "w_su", ops1)
+            accs1 = gemv.mfmas_global_tiles(
+                lane, wave, c["xbuf"], H, UP_K, UP_K, s, ops1
             )
-            fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
+            accs = [
+                fx.Vector.from_elements(
+                    [accs0[tm][d] + accs1[tm][d] for d in range(4)], fx.Float32
+                )
+                for tm in range(len(accs0))
+            ]
+        else:
+            # Stream 4 K-quarters (2048 each, 32 VGPRs) into a single
+            # accumulator set to avoid 128+ VGPR live ranges and VM_CNT stalls.
+            q_k = H // 4
+            accs = None
+            for qp in range_constexpr(4):
+                cur = _wloads(c, "w_su", si, rg * ROWS, q_k, ldk=H, k0=qp * q_k)
+                cur_bf = _bf(c, "w_su", cur)
+                accs = gemv.mfmas_global_tiles(
+                    lane,
+                    wave,
+                    c["xbuf"],
+                    H,
+                    qp * q_k,
+                    q_k,
+                    s,
+                    cur_bf,
+                    init_accs=accs,
+                )
+        for tm in range_constexpr(len(accs)):
+            fx.ptr_store(accs[tm], red + (wave * 64 + lane) * 4)
             gpu.barrier()
             t_cnt = min(L.TILE_M, s - tm * L.TILE_M)
             if tid < (ROWS // 2) * t_cnt:
@@ -307,8 +332,18 @@ def stage_down_pair(c, rg0, rg1, dops):
 def run_down_groups(c, dops):
     """All shared-down row groups of this CTA (2 at 256 CUs, 4 at 128 CUs in
     two pipelined pairs) -> bf16 partials -> every rank's AR2."""
-    bid, blocks = c["bid"], c["blocks"]
+    bid, blocks, s = c["bid"], c["blocks"], c["S"]
     n_groups = DOWN_TASKS // blocks
+    if const_expr(s > L.TILE_M):
+        # Avoid holding `nxt` (32 VGPRs) across stage_down_pair's hs VMEM loads
+        stage_down_pair(c, bid, bid + blocks, dops)
+        for p in range_constexpr(2, n_groups, 2):
+            nxt = [
+                down_loads(c, bid + blocks * p),
+                down_loads(c, bid + blocks * (p + 1)),
+            ]
+            stage_down_pair(c, bid + blocks * p, bid + blocks * (p + 1), nxt)
+        return
     cur = dops
     for p in range_constexpr(0, n_groups, 2):
         if const_expr(p + 2 < n_groups):

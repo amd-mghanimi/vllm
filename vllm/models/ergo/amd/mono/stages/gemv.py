@@ -181,16 +181,20 @@ def mfmas_global(lane, wave, x, ldk, k0, k, s, ops):
     return acc
 
 
-def mfmas_global_tiles(lane, wave, x, ldk, k0, k, s, ops):
+def mfmas_global_tiles(lane, wave, x, ldk, k0, k, s, ops, init_accs=None):
     """`mfmas_global` for `nt = (s + 15) // 16` 16-token tiles, reusing the
     weight operands `ops` across every tile."""
     nt = (s + ROWS - 1) // ROWS
-    if nt == 1:
+    if nt == 1 and init_accs is None:
         return [mfmas_global(lane, wave, x, ldk, k0, k, s, ops)]
     per, n = chunks(k)
     g = lane // ROWS
     r_x = rsrc(x)
-    accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(nt)]
+    accs = (
+        [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(nt)]
+        if init_accs is None
+        else list(init_accs)
+    )
     for i in range_constexpr(per):
         live = wave + WAVES * i < n
         kk = fx.min(wave + WAVES * i, n - 1) * KCH + g * 8
