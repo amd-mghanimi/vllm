@@ -3,6 +3,7 @@
 
 from collections.abc import Generator
 from contextlib import contextmanager
+from typing import TYPE_CHECKING
 
 import torch
 from torch.distributed import ProcessGroup
@@ -27,6 +28,9 @@ from ..utils import StatelessProcessGroup
 from .aiter_custom_all_reduce import AiterCustomAllreduce
 from .base_device_communicator import DeviceCommunicatorBase
 
+if TYPE_CHECKING:
+    from .rocm_pcie_all_reduce import PcieAllReduceBackend
+
 logger = init_logger(__name__)
 
 # Since NCCL 2.29.2, ncclSymkPickKernel accepts registered input with
@@ -35,6 +39,8 @@ NCCL_DIRECT_SYMM_RS_OUTPUT_MIN_VERSION = 22902
 
 
 class CudaCommunicator(DeviceCommunicatorBase):
+    pcie_ar_comm: "PcieAllReduceBackend | None" = None
+
     def __init__(
         self,
         cpu_group: ProcessGroup,
@@ -109,6 +115,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
         from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
         from vllm.distributed.device_communicators.quick_all_reduce import (
             QuickAllReduce,
+        )
+        from vllm.distributed.device_communicators.rocm_pcie_all_reduce import (
+            PcieAllReduceBackend,
+            decode_row_counts,
         )
         from vllm.distributed.device_communicators.symm_mem import (
             SymmMemAllGather,
@@ -248,6 +258,25 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 device=self.device,
                 layout=layout,
                 min_bytes=envs.VLLM_ROCM_HIER_AR_MIN_BYTES,
+            )
+
+        if (
+            use_custom_allreduce
+            and self.world_size == 8
+            and tcp_store_group is None
+            and current_platform.is_rocm()
+            and not envs.VLLM_BATCH_INVARIANT
+            and envs.VLLM_ROCM_PCIE_ALL_REDUCE
+            and config is not None
+            and config.model_config is not None
+            and pcie_socket_layout(self.cpu_group, self.device)
+            == [[0, 1, 2, 3], [4, 5, 6, 7]]
+        ):
+            self.pcie_ar_comm = PcieAllReduceBackend(
+                group=self.cpu_group,
+                device=self.device,
+                hidden=config.model_config.get_hidden_size(),
+                rows=decode_row_counts(config),
             )
 
         from vllm.distributed.parallel_state import _HIER_CUSTOM_ALL_REDUCE_BYTES
@@ -399,6 +428,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             "FLASHINFER",
             "NCCL_SYMM_MEM",
             "QUICK_REDUCE",
+            "ROCM_PCIE",
             "HIERARCHICAL",
             "AITER_CUSTOM",
             "CUSTOM",
@@ -439,6 +469,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             enabled_ar_backends.append("NCCL_SYMM_MEM")
         if self.qr_comm is not None and not self.qr_comm.disabled:
             enabled_ar_backends.append("QUICK_REDUCE")
+        if self.pcie_ar_comm is not None and not self.pcie_ar_comm.disabled:
+            enabled_ar_backends.append("ROCM_PCIE")
         if self.hier_ca_comm is not None and not self.hier_ca_comm.disabled:
             enabled_ar_backends.append("HIER_CA")
         if self.hier_ar_comm is not None and not self.hier_ar_comm.disabled:
@@ -496,6 +528,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             out = qr_comm.quick_all_reduce(input_)
             assert out is not None
             return out
+        pcie_ar_comm = self.pcie_ar_comm
+        if pcie_ar_comm is not None and pcie_ar_comm.should_use(input_):
+            return pcie_ar_comm.all_reduce(input_)
         hier_ca_comm = self.hier_ca_comm
         if (
             hier_ca_comm is not None
@@ -1007,6 +1042,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if self.hier_ar_comm is not None:
             self.hier_ar_comm.destroy()
             self.hier_ar_comm = None
+        if self.pcie_ar_comm is not None:
+            self.pcie_ar_comm.destroy()
+            self.pcie_ar_comm = None
         # Under PyTorch's NCCL symmetric-memory backend this buffer is
         # deregistered through the device group's NCCL communicator.
         self.symm_mem_comm = None

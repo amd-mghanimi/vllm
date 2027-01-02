@@ -299,6 +299,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB: int | None = None
     VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB: int | None = None
     VLLM_ROCM_HIER_AR_MIN_BYTES: int = 512 * 1024
+    VLLM_ROCM_PCIE_ALL_REDUCE: bool = True
     VLLM_ROCM_VIT_FP8_PAD_HEAD_DIM: int = 16
     VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT: int = 480
     VLLM_MOONCAKE_CONNECTOR_TIMEOUT: float = 30.0
@@ -1625,6 +1626,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Default: 512 KiB. 0 disables it.
     "VLLM_ROCM_HIER_AR_MIN_BYTES": lambda: int(
         os.getenv("VLLM_ROCM_HIER_AR_MIN_BYTES", str(512 * 1024))
+    ),
+    # On 8x MI350P over PCIe, run the BF16 all-reduces of decode graphs of up to
+    # 112 rows through one FlyDSL kernel that accumulates in FP32 and rounds
+    # once. Set to 0 to use the other all-reduce backends.
+    "VLLM_ROCM_PCIE_ALL_REDUCE": lambda: (
+        os.getenv("VLLM_ROCM_PCIE_ALL_REDUCE", "1") == "1"
     ),
     # Enable parallel decode top-16 selection for the MiniMax-M3.1 NVFP4
     # indexer on ROCm gfx950 (MI355X). Set to 1 to enable; disabled by default.
