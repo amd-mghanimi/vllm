@@ -150,7 +150,7 @@ def _kv(tp, i, device, slots):
     bf16 (`--kv-cache-dtype-skip-layers sliding_window`), global ones fp8."""
     fp8 = not M.is_local(i + 1)
     scales = [torch.tensor([s], device=device) for s in (M.K_SCALE, M.V_SCALE)]
-    return (2 if fp8 else 1, M.kv_cache(tp, 16, fp8, device), slots, *scales)
+    return (2 if fp8 else 1, M.kv_cache(tp, M.KV_BLOCKS, fp8, device), slots, *scales)
 
 
 def _check(tp: int, rank: int, device) -> None:
@@ -178,18 +178,27 @@ def _check(tp: int, rank: int, device) -> None:
         for s in ROWS:
             for i in (1, 2):
                 run(ep, s, i)
-        _replay(ep, rank, tp, device)
+        _replay(ep, (7, 14), rank, tp, device)
         ep.close()
+        # Split-Mono: wide steps, which share their large buffers
+        if wide := M.wide_rows(tp):
+            split = M.make_mono(vc, model, wide)
+            assert all(k.split_mono for k in split.keys.values())
+            for s in wide:
+                for i in (1, 2):
+                    run(split, s, i)
+            _replay(split, (wide[-1], wide[0]), rank, tp, device)
+            split.close()
 
 
-def _replay(mono, rank: int, tp: int, device) -> None:
+def _replay(mono, widths, rank: int, tp: int, device) -> None:
     """Two step widths, each a step of layers 1 and 2 (with their fronts and
     KV inserts), replayed in one CUDA graph: every replay bit for bit the eager
     run. Inside the graph each rank is late into each step by its own amount,
     and before each replay every rank sleeps a random time, so the ranks reach
     every hand-off out of step."""
     steps = []
-    for s in (7, 14):
+    for s in widths:
         inp = M.step_inputs(s, tp, rank, device, seed=s)
         kvs = {i: _kv(tp, i, device, inp["slots"]) for i in (1, 2)}
         outs = {}

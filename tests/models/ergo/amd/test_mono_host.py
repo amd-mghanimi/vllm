@@ -48,15 +48,60 @@ def step(monkeypatch):
     return serves
 
 
-@pytest.mark.parametrize("seqs", [1, 2])
+@pytest.mark.parametrize("seqs", [1, 2, 4, 8, 16, 24, 32])
 def test_verify_steps_of_one_and_two_sequences_run_mono(step, seqs):
     assert step(seqs * (K + 1))
 
 
 def test_decode_steps_run_mono_up_to_max_rows(step):
+    assert runtime.MAX_ROWS_XGMI == 16
+    assert runtime.MAX_ROWS_PCIE == 224
+    assert runtime.MAX_ROWS == 224
     assert all(step(rows) for rows in range(1, runtime.MAX_ROWS + 1))
     assert not step(runtime.MAX_ROWS + 1)
-    assert not step(3 * (K + 1))  # 21 rows: the stock model
+    assert not step(33 * (K + 1))  # 231 rows: the stock model
+
+
+@pytest.mark.parametrize(
+    "blocks, pcie_ar, tp_size, tpx, expected",
+    [
+        (256, False, 8, False, 16),
+        (256, True, 8, False, 16),
+        (128, False, 8, False, 16),
+        (128, True, 4, False, 16),
+        (128, True, 8, True, 16),
+        (128, True, 8, False, 224),
+    ],
+)
+def test_max_rows_gating_by_architecture_and_topology(
+    blocks, pcie_ar, tp_size, tpx, expected
+):
+    assert runtime.max_rows(blocks, pcie_ar, tp_size=tp_size, tpx=tpx) == expected
+
+
+def test_dbo_refusal_respects_per_architecture_max_rows(monkeypatch):
+    monkeypatch.setattr(runtime, "_device_refusals", lambda: [])
+    # 256-CU xGMI (MI355X/MI350X) keeps MAX_ROWS_XGMI = 16
+    monkeypatch.setattr(runtime, "_device_blocks", lambda: 256)
+    monkeypatch.setattr(runtime, "_use_pcie_ar", lambda tp, b: False)
+    cfg = _config()
+    cfg.parallel_config.use_ubatching = True
+    cfg.parallel_config.dbo_decode_token_threshold = 24
+    assert runtime.config_refusals(cfg) == []
+    cfg.parallel_config.dbo_decode_token_threshold = 16
+    got = runtime.config_refusals(cfg)
+    assert len(got) == 1 and "at most 16 tokens" in got[0], got
+    # 128-CU TP8 PCIe (MI350P) serves up to 224 tokens
+    monkeypatch.setattr(runtime, "_device_blocks", lambda: 128)
+    monkeypatch.setattr(runtime, "_use_pcie_ar", lambda tp, b: True)
+    cfg.parallel_config.dbo_decode_token_threshold = 24
+    got = runtime.config_refusals(cfg)
+    assert len(got) == 1 and "at most 224 tokens" in got[0], got
+    cfg.parallel_config.dbo_decode_token_threshold = 224
+    got = runtime.config_refusals(cfg)
+    assert len(got) == 1 and "at most 224 tokens" in got[0], got
+    cfg.parallel_config.dbo_decode_token_threshold = 225
+    assert runtime.config_refusals(cfg) == []
 
 
 def test_only_built_widths_run_mono(step):
@@ -464,7 +509,8 @@ def test_scratch_and_peer_regions_do_not_overlap(tp, blocks):
     )
 
     for lay, start in [
-        (scratch_layout(s, tp, blocks), 0) for s in range(1, runtime.MAX_ROWS + 1)
+        (scratch_layout(s, tp, blocks), 0)
+        for s in range(1, runtime.max_rows(blocks, pcie_ar=False, tp_size=tp) + 1)
     ] + [(peer_layout(tp, blocks), guard.FLAG_BYTES)]:
         spans = sorted(lay.values())
         assert spans[0][0] >= start
@@ -473,6 +519,20 @@ def test_scratch_and_peer_regions_do_not_overlap(tp, blocks):
     assert peer_buffer_bytes(tp, blocks) >= guard.FLAG_BYTES + 2 * (
         scratch_bytes(peer_layout(tp, blocks)) - guard.FLAG_BYTES
     )
+
+
+def test_xgmi_peer_layout_preserves_upstream_hbm_footprint():
+    """XGMI PeerBuffer stays capped at upstream XGMI_S_MAX = 32 (~54 MiB/GPU),
+    preventing uncached HBM inflation on 256-CU MI355X/MI350X."""
+    pytest.importorskip("flydsl")
+    from vllm.models.ergo.amd.mono.layer import (
+        XGMI_S_MAX,
+        peer_buffer_bytes,
+    )
+
+    assert XGMI_S_MAX == 2 * L.TILE_M == 32
+    xgmi_bytes = peer_buffer_bytes(8, 256, pcie_ar=False)
+    assert 50 * 1024 * 1024 <= xgmi_bytes < 60 * 1024 * 1024, xgmi_bytes
 
 
 def test_pcie_ar_dual_region_peer_and_scratch_layout(monkeypatch):
@@ -497,7 +557,7 @@ def test_pcie_ar_dual_region_peer_and_scratch_layout(monkeypatch):
     assert peer_payload_bytes(pcie_ar=False) == 0
     assert pay_bytes == AR_PCIE.payload_buffer_bytes(L.MAX_TOKENS) and pay_bytes > 0
 
-    for s in range(1, runtime.MAX_ROWS + 1):
+    for s in range(1, runtime.max_rows(128, True) + 1):
         lay = scratch_layout(s, 8, 128, pcie_ar=True)
         for name in PCIE_MAILBOXES + PCIE_BUFFERS:
             assert name in lay and lay[name][1] > 0, (s, name)
@@ -540,20 +600,66 @@ def test_pcie_ar_dual_region_peer_and_scratch_layout(monkeypatch):
         buf.payload_local = 0
 
 
-def test_pcie_ar_worker_flags_fit():
-    """Every all-reduce worker's flag and counter lies inside its buffer, and
-    the xGMI peer buffer keeps its size."""
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [
+        # Activates strictly for 128-CU TP8 PCIe AR at s > 16 and s % 4 == 0
+        (dict(tokens=20, tp=8, blocks=128, pcie_ar=True), True),
+        (dict(tokens=28, tp=8, blocks=128, pcie_ar=True), True),
+        (dict(tokens=36, tp=8, blocks=128, pcie_ar=True), True),
+        (dict(tokens=56, tp=8, blocks=128, pcie_ar=True), True),
+        (dict(tokens=72, tp=8, blocks=128, pcie_ar=True), True),
+        (dict(tokens=112, tp=8, blocks=128, pcie_ar=True), True),
+        (dict(tokens=112, tp=8, blocks=128, pcie_ar=True, split_mono=True), True),
+        (dict(tokens=168, tp=8, blocks=128, pcie_ar=True, split_mono=True), True),
+        (dict(tokens=224, tp=8, blocks=128, pcie_ar=True, split_mono=True), True),
+        # Leaves s <= 16 untouched
+        (dict(tokens=1, tp=8, blocks=128, pcie_ar=True), False),
+        (dict(tokens=4, tp=8, blocks=128, pcie_ar=True), False),
+        (dict(tokens=7, tp=8, blocks=128, pcie_ar=True), False),
+        (dict(tokens=16, tp=8, blocks=128, pcie_ar=True), False),
+        # Leaves non-multiple-of-4 high-batch widths untouched
+        (dict(tokens=17, tp=8, blocks=128, pcie_ar=True), False),
+        (dict(tokens=21, tp=8, blocks=128, pcie_ar=True), False),
+        (dict(tokens=30, tp=8, blocks=128, pcie_ar=True), False),
+        # Leaves 256-CU xGMI, non-PCIe, TP4 and TPX untouched
+        (dict(tokens=28, tp=8, blocks=256, pcie_ar=False), False),
+        (dict(tokens=28, tp=8, blocks=256, pcie_ar=True), False),
+        (dict(tokens=7, tp=8, blocks=256, pcie_ar=False), False),
+        (dict(tokens=28, tp=8, blocks=128, pcie_ar=False), False),
+        (dict(tokens=28, tp=4, blocks=128, pcie_ar=True), False),
+        (dict(tokens=28, tp=8, blocks=128, pcie_ar=True, tpx=True), False),
+    ],
+)
+def test_fused_ar2_gating(kwargs, expected):
+    """Early-RS-only AR2 + pre-AG4 shared-norm fusion activates strictly for
+    128-CU TP8 PCIe AR at s > 16 with s % 4 == 0."""
+    pytest.importorskip("flydsl")
+    from vllm.models.ergo.amd.mono.layer import LayerBuild, use_fused_ar2
+
+    assert use_fused_ar2(LayerBuild(**kwargs)) is expected
+
+
+def test_pcie_ar_32cta_and_xcd_layout_bounds():
+    """MAX_AR_CTAS == 32 scratch/peer layout stays strictly within PeerBuffer
+    bounds while preserving XGMI_S_MAX == 32 (52.0 MiB/GPU) on 256-CU xGMI."""
     pytest.importorskip("flydsl")
     from vllm.models.ergo.amd.mono.common import guard
     from vllm.models.ergo.amd.mono.layer import (
         S_MAX,
+        XGMI_S_MAX,
         peer_buffer_bytes,
         scratch_layout,
     )
     from vllm.models.ergo.amd.mono.stages import allreduce_pcie as AR_PCIE
 
     assert AR_PCIE.MAX_AR_CTAS == 32
-    assert [AR_PCIE.ar_ctas(rows) for rows in (1, 7, 16, 32)] == [4, 4, 8, 32]
+    assert AR_PCIE.ar_ctas(1, 32, 15) == 4
+    assert AR_PCIE.ar_ctas(7, 32, 15) == 4
+    assert AR_PCIE.ar_ctas(16, 32, 15) == 8
+    assert AR_PCIE.ar_ctas(28, 32, 0b0101) == 32
+    assert AR_PCIE.ar_ctas(112, 32, 0b0101) == 32
+    assert AR_PCIE.ar_ctas(112, 8, 0b0101) == 8
 
     # Worst-case flag offset (slot=3, stage=2, cta=31, local=3) fits in PeerBuffer
     flag_bytes = peer_buffer_bytes(8, 128, pcie_ar=True)
@@ -563,13 +669,16 @@ def test_pcie_ar_worker_flags_fit():
     ) * AR_PCIE.FLAG_STRIDE_I32 + 3
     assert guard.FLAG_BYTES + (max_flag_i32 + 1) * 4 <= flag_bytes
 
-    # Worst-case XCD arrival counter fits in scratch
+    # Worst-case XCD arrival counter and AR2 wave-ssq offsets fit in scratch
     lay = scratch_layout(S_MAX, 8, 128, pcie_ar=True)
     max_ctr_idx = (((AR_PCIE.NUM_SLOTS - 1) * 3 + 2) * 8 + 3) * 16
     assert (max_ctr_idx + 1) * 4 <= lay["ar_xcd_ctr"][1]
+    assert lay["ar2_ssq_w"][1] >= S_MAX * 4 * 4
     for done_name in ("ar1_done", "ar2_done", "ar23_done"):
         assert lay[done_name][1] >= AR_PCIE.MAX_AR_CTAS * 8
 
+    # 256-CU xGMI HBM footprint remains untouched at XGMI_S_MAX = 32 (52.0 MiB/GPU)
+    assert XGMI_S_MAX == 32
     xgmi_bytes = peer_buffer_bytes(8, 256, pcie_ar=False)
     assert 50 * 1024 * 1024 <= xgmi_bytes < 60 * 1024 * 1024, xgmi_bytes
 
@@ -578,13 +687,16 @@ def test_pcie_ar_worker_flags_fit():
     "over, what",
     [
         ({"tokens": 0}, "rows"),
-        ({"tokens": 17, "blocks": 128, "pcie_ar": True}, "rows"),
+        ({"tokens": 17, "blocks": 128, "pcie_ar": True}, "single-kernel"),
         ({"tokens": L.MAX_TOKENS + 1}, "rows"),
         ({"tp": 2}, "tp 2"),
         ({"blocks": 64}, "blocks 64"),
         ({"tokens": 16, "tpx": True}, "TPX takes"),
         ({"tp": 4, "pcie_ar": True}, "pcie_ar requires TP8 without TPX"),
         ({"tpx": True, "pcie_ar": True}, "pcie_ar requires TP8 without TPX"),
+        ({"tokens": 28, "blocks": 256, "pcie_ar": False}, "single-kernel"),
+        ({"tokens": 28, "blocks": 256, "pcie_ar": True}, "single-kernel"),
+        ({"tokens": 28, "blocks": 128, "pcie_ar": False}, "single-kernel"),
     ],
 )
 def test_unbuildable_launches_are_refused(over, what):
@@ -593,6 +705,91 @@ def test_unbuildable_launches_are_refused(over, what):
 
     with pytest.raises(ValueError, match=what):
         build_layer(LayerBuild(**{"tokens": 7, **over}))
+
+
+def test_split_mono_dispatch_and_refusals():
+    """Split-Mono takes the steps past `SINGLE_MAX_TOKENS` on 128-CU TP8 PCIe
+    only, and refuses 256-CU xGMI, TP4, TPX and S > 224."""
+    pytest.importorskip("flydsl")
+    from vllm.models.ergo.amd.mono.layer import LayerBuild, build_layer
+    from vllm.models.ergo.amd.mono.split import build_split_layer
+
+    assert L.SINGLE_MAX_TOKENS == 16
+    assert L.MAX_TOKENS == 224
+
+    # the boundary on 128-CU TP8 PCIe
+    for s in (1, 7, 8, 14, 16):
+        assert not runtime.use_split_mono(s, 128, True), s
+    for s in (17, 21, 24, 28, 32, 56, 112, 168, 224):
+        assert runtime.use_split_mono(s, 128, True), s
+    # Never dispatches on 256-CU xGMI, non-PCIe, TP4, or TPX
+    assert not runtime.use_split_mono(112, 256, False)
+    assert not runtime.use_split_mono(112, 256, True)
+    assert not runtime.use_split_mono(112, 128, False)
+    assert not runtime.use_split_mono(112, 128, True, tp_size=4)
+    assert not runtime.use_split_mono(112, 128, True, tpx=True)
+
+    # Both build_split_layer and build_layer(split_mono=True) enforce 128-CU PCIe guard
+    bad_keys = [
+        LayerBuild(tokens=112, tp=8, blocks=256, pcie_ar=False, split_mono=True),
+        LayerBuild(tokens=112, tp=8, blocks=256, pcie_ar=True, split_mono=True),
+        LayerBuild(tokens=112, tp=8, blocks=128, pcie_ar=False, split_mono=True),
+        LayerBuild(tokens=112, tp=4, blocks=128, pcie_ar=True, split_mono=True),
+        LayerBuild(
+            tokens=112, tp=8, blocks=128, pcie_ar=True, tpx=True, split_mono=True
+        ),
+        LayerBuild(tokens=225, tp=8, blocks=128, pcie_ar=True, split_mono=True),
+    ]
+    for key in bad_keys:
+        with pytest.raises(ValueError):
+            build_split_layer(key)
+        with pytest.raises(ValueError):
+            build_layer(key)
+
+
+@pytest.mark.parametrize("s", [17, 24, 28, 56, 112, 168, 224])
+def test_split_mono_scratch_and_peer_layout_bounds(s):
+    """Split-Mono's scratch / peer layout stays non-overlapping
+    and in-bounds while preserving XGMI_S_MAX=32 (52.0 MiB/GPU) on MI355X."""
+    pytest.importorskip("flydsl")
+    from vllm.models.ergo.amd.mono.layer import (
+        BUFFERS,
+        PCIE_BUFFERS,
+        PCIE_MAILBOXES,
+        SPLIT_BUFFERS,
+        XGMI_S_MAX,
+        peer_buffer_bytes,
+        peer_payload_bytes,
+        scratch_layout,
+        shared_layout,
+    )
+    from vllm.models.ergo.amd.mono.stages import allreduce_pcie as AR_PCIE
+
+    lay = scratch_layout(s, 8, 128, pcie_ar=True, split_mono=True)
+    shr = shared_layout(s, 8)
+    # the counters and tagged regions stay a width's own
+    assert not lay.keys() & shr.keys()
+    assert {"ug_ctr", "ready_g", "ar_xcd_ctr", "ar_claim"} < lay.keys()
+    for name in PCIE_MAILBOXES + BUFFERS + PCIE_BUFFERS + SPLIT_BUFFERS:
+        assert (lay | shr)[name][1] > 0, (s, name)
+    for spans in (sorted(lay.values()), sorted(shr.values())):
+        assert all(o % 8 == 0 for o, _ in spans)
+        assert all(a + n <= b for (a, n), (b, _) in zip(spans, spans[1:])), spans
+
+    np_tot = -(-s // 8)
+    for rdy in ("route_rdy", "bstat1_rdy", "bstat2_rdy"):
+        assert lay[rdy][1] >= np_tot * 8, (s, rdy)
+    assert lay["ar2_ssq_w"][1] >= s * 4 * 4
+    assert lay["ar_claim"][1] >= AR_PCIE.CLAIM_WORDS * 4
+    assert peer_payload_bytes(pcie_ar=True) == AR_PCIE.payload_buffer_bytes(
+        L.MAX_TOKENS
+    )
+    assert peer_buffer_bytes(8, 128, pcie_ar=True) == AR_PCIE.flag_buffer_bytes()
+
+    # MI355X/MI350X xGMI footprint untouched
+    assert XGMI_S_MAX == 32
+    xgmi_bytes = peer_buffer_bytes(8, 256, pcie_ar=False)
+    assert 50 * 1024 * 1024 <= xgmi_bytes < 60 * 1024 * 1024, xgmi_bytes
 
 
 @pytest.mark.parametrize("blocks", [128, 256])
@@ -664,3 +861,32 @@ def test_pcie_ar2_bf16_launch_compiles(tokens, monkeypatch):
         )
     )
     flyc.compile(launch, *[0] * len(ABI), compile_only=True)
+
+
+@pytest.mark.parametrize("tokens", [17, 21, 24, 28, 32, 56, 112, 168, 224])
+@pytest.mark.parametrize("ar2_bf16", [False, True])
+def test_split_mono_launch_compiles(tokens, ar2_bf16, monkeypatch):
+    """Split-Mono (HA + 4-wave AGPR HM + HB) compiles for gfx950."""
+    flyc = pytest.importorskip("flydsl.compiler")
+    from vllm.models.ergo.amd.mono.layer import LayerBuild
+    from vllm.models.ergo.amd.mono.split import build_split_layer
+    from vllm.models.ergo.amd.mono.split.ha import HA_ABI
+    from vllm.models.ergo.amd.mono.split.hb import HB_ABI
+    from vllm.models.ergo.amd.mono.split.hm import HM_ABI
+
+    monkeypatch.setenv("FLYDSL_GPU_ARCH", "gfx950")
+    ha, hm, hb = build_split_layer(
+        LayerBuild(
+            tokens=tokens,
+            tp=8,
+            blocks=128,
+            kv_block_size=64,
+            eps=1e-12,
+            pcie_ar=True,
+            pcie_ar2_bf16=ar2_bf16,
+            split_mono=True,
+        )
+    )
+    flyc.compile(ha, *[0] * len(HA_ABI), compile_only=True)
+    flyc.compile(hm, *[0] * len(HM_ABI), compile_only=True)
+    flyc.compile(hb, *[0] * len(HB_ABI), compile_only=True)

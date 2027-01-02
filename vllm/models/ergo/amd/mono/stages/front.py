@@ -29,8 +29,10 @@ from vllm.models.ergo.amd.mono.ops import (
     bf16_round,
     hw_rsq,
     ld,
+    lds_barrier,
     mfma_bf16,
     rsrc,
+    sched_barrier,
     st,
     traced,
     wave_sum,
@@ -91,7 +93,7 @@ def loads(c, task):
 @traced
 def wait_out(c):
     """Every boundary task's OUTF: `out` is complete."""
-    n = L.NRED
+    n = c["blocks"] if c.get("split_b", False) else L.NRED
     if c["tid"] < n:
         c["poll"]([(CP.mine(c, "outf"), c["tid"], 1)])
     gpu.barrier()
@@ -151,21 +153,74 @@ def stage_gemv(c, task, ops):
     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
     qr = qkv_rows(c["tp"])
     g, q = _task(task)
+    if const_expr(c.get("y_pick", False)):
+        # coalesced copy of `out` K-part (2048 bf16, 32 tokens: 128.5 KiB)
+        # into idle `xq_lds`: 2x fewer barriers, 4x batched MALL loads, 0 VM_CNT stall!
+        xrow = PART_K + gemv.LDS_PAD
+        xl = c["xq_lds"]
+        t_chunk = 32
+        per, n = gemv.chunks(PART_K)
+        lg = lane // ROWS
+        for t0 in range_constexpr(0, s, t_chunk):
+            c_cnt = min(t_chunk, s - t0)
+            gemv.rows_to_lds(
+                tid,
+                c["args"]["out"],
+                PART_K,
+                c_cnt,
+                xl,
+                xrow,
+                cm=CM_DEV,
+                ldk=H,
+                k0=q * PART_K,
+                t0=t0,
+                nbytes=s * H * 2,
+            )
+            for sub_t in range_constexpr((c_cnt + L.TILE_M - 1) // L.TILE_M):
+                t_cnt = min(L.TILE_M, c_cnt - sub_t * L.TILE_M)
+                tl = sub_t * L.TILE_M + fx.min(lane % ROWS, t_cnt - 1)
+                acc0 = fx.Vector.filled(4, 0.0, fx.Float32)
+                acc1 = fx.Vector.filled(4, 0.0, fx.Float32)
+                for i in range_constexpr(per):
+                    kk = fx.min(wave + WAVES * i, n - 1) * gemv.KCH + lg * 8
+                    for qq in range_constexpr(4):
+                        xb = fx.Vector(
+                            fx.ptr_load(
+                                xl + (tl * xrow + kk + 32 * qq) // 2,
+                                result_type=fx.Vector.make_type(4, fx.Int32),
+                            )
+                        )
+                        xbf = xb.bitcast(fx.BFloat16)
+                        acc0 = mfma_bf16(ops[0][i][qq].bitcast(fx.BFloat16), xbf, acc0)
+                        acc1 = mfma_bf16(ops[1][i][qq].bitcast(fx.BFloat16), xbf, acc1)
+                for j, acc in ((0, acc0), (1, acc1)):
+                    fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
+                    lds_barrier()
+                    if tid < ROWS * t_cnt:
+                        r, ti = tid % ROWS, tid // ROWS
+                        t = t0 + sub_t * L.TILE_M + ti
+                        row = (g + j) * ROWS + r
+                        c["put"](
+                            c["fpart"], (t * qr + row) * PARTS + q, row_sum(red, r, ti)
+                        )
+                    lds_barrier()
+        return
     accs = _mfmas(lane, wave, c["args"]["out"], q * PART_K, s, ops)
     red_stride = WAVES * 64 * 4
-    fx.ptr_store(accs[0][0], red + (wave * 64 + lane) * 4)
-    fx.ptr_store(accs[0][1], red + (red_stride + (wave * 64 + lane) * 4))
-    gpu.barrier()
-    half_thr = ROWS * s
-    if tid < 2 * half_thr:
-        j = tid // half_thr
-        rem = tid % half_thr
-        r, ti = rem % ROWS, rem // ROWS
-        row = (g + j) * ROWS + r
-        val = row_sum(red + j * red_stride, r, ti)
-        c["put"](c["fpart"], (ti * qr + row) * PARTS + q, val)
-    gpu.barrier()
-    return
+    if const_expr(s <= L.TILE_M):
+        fx.ptr_store(accs[0][0], red + (wave * 64 + lane) * 4)
+        fx.ptr_store(accs[0][1], red + (red_stride + (wave * 64 + lane) * 4))
+        gpu.barrier()
+        half_thr = ROWS * s
+        if tid < 2 * half_thr:
+            j = tid // half_thr
+            rem = tid % half_thr
+            r, ti = rem % ROWS, rem // ROWS
+            row = (g + j) * ROWS + r
+            val = row_sum(red + j * red_stride, r, ti)
+            c["put"](c["fpart"], (ti * qr + row) * PARTS + q, val)
+        gpu.barrier()
+        return
     for tm in range_constexpr(len(accs)):
         t_cnt = min(L.TILE_M, s - tm * L.TILE_M)
         for j in range_constexpr(TASK_GROUPS):
@@ -177,6 +232,74 @@ def stage_gemv(c, task, ops):
                 row = (g + j) * ROWS + r
                 c["put"](c["fpart"], (t * qr + row) * PARTS + q, row_sum(red, r, ti))
             gpu.barrier()
+
+
+@traced
+def stage_gemv_pair(c, task0, task1, ops0):
+    """Fused 2-task front wqkv GEMV for tasks `(task0, task1)` sharing the SAME
+    K-quarter `q = task0 % 4 == task1 % 4` (80 CTAs x 2 tasks = 160 tasks at TP8):
+    copies each 32-token chunk of `out` into `xq_lds` ONCE for BOTH tasks, and
+    issues `ops1` during `t0 == 0`'s `ops0` LDS MFMAs so `g0` starts with ZERO stall!"""
+    s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
+    qr = qkv_rows(c["tp"])
+    g0, q = _task(task0)
+    g1, _ = _task(task1)
+    xrow = PART_K + gemv.LDS_PAD
+    per, n = gemv.chunks(PART_K)
+    lg = lane // ROWS
+    xl = c["xq_lds"]
+    t_chunk = 32
+    for t0 in range_constexpr(0, s, t_chunk):
+        sched_barrier()
+        c_cnt = min(t_chunk, s - t0)
+        gemv.rows_to_lds(
+            tid,
+            c["args"]["out"],
+            PART_K,
+            c_cnt,
+            xl,
+            xrow,
+            cm=CM_DEV,
+            ldk=H,
+            k0=q * PART_K,
+            t0=t0,
+            nbytes=s * H * 2,
+            batch=4,
+            lds_only=True,
+        )
+        if const_expr(t0 == 0):
+            ops1 = loads(c, task1)
+        for g_t, ops in ((g0, ops0), (g1, ops1)):
+            for sub_t in range_constexpr((c_cnt + L.TILE_M - 1) // L.TILE_M):
+                t_cnt = min(L.TILE_M, c_cnt - sub_t * L.TILE_M)
+                tl = sub_t * L.TILE_M + fx.min(lane % ROWS, t_cnt - 1)
+                acc0 = fx.Vector.filled(4, 0.0, fx.Float32)
+                acc1 = fx.Vector.filled(4, 0.0, fx.Float32)
+                for i in range_constexpr(per):
+                    kk = fx.min(wave + WAVES * i, n - 1) * gemv.KCH + lg * 8
+                    for qq in range_constexpr(4):
+                        xb = fx.Vector(
+                            fx.ptr_load(
+                                xl + (tl * xrow + kk + 32 * qq) // 2,
+                                result_type=fx.Vector.make_type(4, fx.Int32),
+                            )
+                        )
+                        xbf = xb.bitcast(fx.BFloat16)
+                        acc0 = mfma_bf16(ops[0][i][qq].bitcast(fx.BFloat16), xbf, acc0)
+                        acc1 = mfma_bf16(ops[1][i][qq].bitcast(fx.BFloat16), xbf, acc1)
+                for j, acc in ((0, acc0), (1, acc1)):
+                    fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
+                    lds_barrier()
+                    if tid < ROWS * t_cnt:
+                        r, ti = tid % ROWS, tid // ROWS
+                        t = t0 + sub_t * L.TILE_M + ti
+                        row = (g_t + j) * ROWS + r
+                        c["put"](
+                            c["fpart"],
+                            (t * qr + row) * PARTS + q,
+                            row_sum(red, r, ti),
+                        )
+                    lds_barrier()
 
 
 def gemv_start(blocks: int = BLOCKS, no_rearm: bool = False) -> int:

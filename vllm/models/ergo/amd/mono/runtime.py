@@ -31,8 +31,10 @@ logger = init_logger(__name__)
 # a wait's deadline: half of the watchdog's timeout, at most this (`common.guard`)
 MAX_DEADLINE_S = 60.0
 MIN_DEADLINE_S = 5.0
-# the widest step the launch takes
-MAX_ROWS = 16
+# the widest step the launch takes on upstream 256-CU xGMI / TP4 vs 128-CU TP8 PCIe
+MAX_ROWS_XGMI = 16
+MAX_ROWS_PCIE = 224
+MAX_ROWS = MAX_ROWS_PCIE
 FRONT_ABI = ("w_qkv", "q_norm_w", "k_norm_w", "cos_sin", "positions", "q_out", "k_out",
              "v_out", "kv_cache", "slot_mapping", "k_scale", "v_scale")  # fmt: skip
 
@@ -117,6 +119,44 @@ def _use_pcie_ar(tp_size: int, blocks: int) -> bool:
     return blocks == 128
 
 
+def max_rows(
+    blocks: int | None = None,
+    pcie_ar: bool | None = None,
+    tp_size: int = 8,
+    tpx: bool = False,
+) -> int:
+    """Maximum decoded/verified rows served by the monokernel for this device
+    and collective path.
+
+    256-CU xGMI GPUs (MI355X/MI350X), TP4, and TPX keep the upstream
+    `MAX_ROWS_XGMI = 16` cap; 128-CU TP8 PCIe (MI350P, non-TPX) unlocks
+    high-batch decode up to `MAX_ROWS_PCIE`."""
+    if tpx or tp_size != 8:
+        return MAX_ROWS_XGMI
+    if blocks is None:
+        blocks = _device_blocks()
+    if pcie_ar is None:
+        pcie_ar = _use_pcie_ar(tp_size, blocks)
+    return MAX_ROWS_PCIE if (blocks == 128 and pcie_ar) else MAX_ROWS_XGMI
+
+
+def use_split_mono(
+    tokens: int,
+    blocks: int,
+    pcie_ar: bool,
+    tp_size: int = 8,
+    tpx: bool = False,
+) -> bool:
+    """Whether `tokens` dispatches to Split-Mono (`HA + 4-wave AGPR HM + HB`).
+
+    Only on 128-CU TP8 PCIe (non-TPX), for the widths one launch does not take
+    (`layout.SINGLE_MAX_TOKENS`)."""
+    from . import layout as L
+
+    on_pcie = pcie_ar and tp_size == 8 and blocks == 128 and not tpx
+    return on_pcie and tokens > L.SINGLE_MAX_TOKENS
+
+
 def _device_refusals() -> list[str]:
     """The GPU and FlyDSL: the kernels are CDNA4 (gfx950) code, and the launch
     keeps one CTA resident on every compute unit, so a partitioned GPU (fewer
@@ -160,13 +200,17 @@ def config_refusals(vllm_config) -> list[str]:
         reasons.append("no pipeline or data parallelism")
     if pc.enable_eplb or pc.use_sequence_parallel_moe:
         reasons.append("no EPLB or sequence-parallel MoE")
-    if pc.use_ubatching and pc.dbo_decode_token_threshold <= MAX_ROWS:
+    row_cap = max_rows(
+        tp_size=pc.tensor_parallel_size,
+        tpx=vllm_config.kernel_config.monokernel_tp_experts,
+    )
+    if pc.use_ubatching and pc.dbo_decode_token_threshold <= row_cap:
         # a micro-batched step would run two launches of one width at once on
         # the same scratch and epoch; decode steps of fewer tokens than the
         # threshold are not micro-batched
         reasons.append(
-            f"no micro-batched decode steps of at most {MAX_ROWS} tokens "
-            f"(dbo_decode_token_threshold > {MAX_ROWS})"
+            f"no micro-batched decode steps of at most {row_cap} tokens "
+            f"(dbo_decode_token_threshold > {row_cap})"
         )
     if deadline_s(vllm_config) < MIN_DEADLINE_S:
         reasons.append(
@@ -255,7 +299,11 @@ def launch_widths(vllm_config, decode_query_len: int) -> tuple[int, ...]:
             decode_cudagraph_capture_max_tokens(cc),
         )
         sizes = [n * q for n, q in shapes]
-    return tuple(sorted({s for s in sizes if 1 <= s <= MAX_ROWS}))
+    row_cap = max_rows(
+        tp_size=vllm_config.parallel_config.tensor_parallel_size,
+        tpx=vllm_config.kernel_config.monokernel_tp_experts,
+    )
+    return tuple(sorted({s for s in sizes if 1 <= s <= row_cap}))
 
 
 def _layer_tensors(layer, next_norm) -> dict:
@@ -416,7 +464,8 @@ def tp_agree(ok: bool) -> bool:
 
 class ErgoMono:
     """One rank's launches: the peer buffer, the guard block (word 0 the step
-    epoch), a scratch buffer a width and every MoE layer's tensors."""
+    epoch), a scratch buffer a width, the buffer Split-Mono's widths share and every
+    MoE layer's tensors."""
 
     def __init__(self, model, vllm_config, decode_query_len: int = 1) -> None:
         from ..moe import ErgoMoE
@@ -433,6 +482,7 @@ class ErgoMono:
             peer_payload_bytes,
             scratch_bytes,
             scratch_layout,
+            shared_layout,
         )
 
         tp = get_tp_group()
@@ -469,7 +519,11 @@ class ErgoMono:
             logger.warning(
                 "Ergo monokernel: vLLM captures no FULL decode graph of at most "
                 "%d tokens; every step runs the regular layers",
-                MAX_ROWS,
+                max_rows(
+                    self.blocks,
+                    tp_size=self.tp_size,
+                    tpx=vllm_config.kernel_config.monokernel_tp_experts,
+                ),
             )
         eps = model.layers[0].post_attention_norm.variance_epsilon
         kv_bs = vllm_config.cache_config.block_size
@@ -519,6 +573,13 @@ class ErgoMono:
                 wqkv_packed=self.packed[1],
                 pcie_ar=self.pcie_ar,
                 pcie_ar2_bf16=self.pcie_ar2_bf16,
+                split_mono=use_split_mono(
+                    s,
+                    self.blocks,
+                    self.pcie_ar,
+                    tp_size=self.tp_size,
+                    tpx=s in tpx,
+                ),
             )
             for s in self.widths
         }
@@ -530,6 +591,7 @@ class ErgoMono:
                         self.tp_size,
                         self.blocks,
                         pcie_ar=self.pcie_ar,
+                        split_mono=self.keys[s].split_mono,
                     )
                 ),
                 dtype=torch.uint8,
@@ -537,14 +599,14 @@ class ErgoMono:
             )
             for s in self.widths
         }
+        split = [s for s in self.widths if self.keys[s].split_mono]
         for s, scratch in self.scratch.items():
-            arm_scratch(
-                scratch,
-                s,
-                self.tp_size,
-                self.blocks,
-                pcie_ar=self.pcie_ar,
-            )
+            if s not in split:
+                arm_scratch(scratch, s, self.tp_size, self.blocks, pcie_ar=self.pcie_ar)
+        shared = [scratch_bytes(shared_layout(s, self.tp_size)) for s in split]
+        self.shared = torch.zeros(
+            max(shared, default=0), dtype=torch.uint8, device=device
+        )
         n = len(model.layers)
         self.tensors = {
             i: _layer_tensors(
@@ -590,7 +652,12 @@ class ErgoMono:
         }
         # every width compiles now, before the KV cache and graph capture
         for key in self.keys.values():
-            compile_only(build_layer(key))
+            if key.split_mono:
+                from .split import compile_split_layer
+
+                compile_split_layer(key)
+            else:
+                compile_only(build_layer(key))
         # the KV mode of each layer a launch's front writes (`_kv_target`)
         self.kv_modes: dict[int, int] = {}
         # each MoE layer hands a step the launch serves to it (`__call__`)
@@ -695,6 +762,7 @@ class ErgoMono:
              "res_out": res_out},
             scratch=self.scratch[s], peers=self.peer.addresses, rank=self.rank,
             epoch=self.epoch, layer=i, front=front is not None, rope=rope, kv=kv,
+            shared=self.shared,
         )  # fmt: skip
         return res_out, out
 

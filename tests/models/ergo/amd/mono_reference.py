@@ -78,6 +78,7 @@ CONFIG: dict[str, Any] = {
 }
 MOE_LAYERS = (1, 2, 3)
 KV_BLOCK = 64  # the recipe's block size
+KV_BLOCKS = 128  # enough for `step_inputs` at 224 rows
 # Per-tensor KV scales of the fp8 cache: powers of two, so a scale the launch
 # multiplies by its inverse and one vLLM's insert divides by round alike; not
 # 1, so a scale applied twice, or not at all, shows.
@@ -121,6 +122,13 @@ def engine_config(tp: int, quant: dict | None = None):
     # `amd_kernels` route repacks the weights the stock layer reads.
     vc.kernel_config.amd_kernels.enabled = False
     return vc
+
+
+def wide_rows(tp: int) -> tuple[int, ...]:
+    """The Split-Mono widths to test, none on a GPU that does not run them."""
+    from vllm.models.ergo.amd.mono import runtime
+
+    return tuple(s for s in (24, 56, 112, 224) if s <= runtime.max_rows(tp_size=tp))
 
 
 def make_mono(vc, model, widths):
@@ -267,7 +275,7 @@ def step_inputs(s: int, tp: int, rank: int, device, seed: int = 0) -> dict:
             positions.append(0)
             slots.append(-1)
             continue
-        pos = 100 + 300 * seq + j
+        pos = (100 + 300 * seq) % 3900 + j
         positions.append(pos)
         slots.append((1 + 4 * seq) * KV_BLOCK + pos % KV_BLOCK)
     residual = torch.randn(s, L.HIDDEN, generator=g)
@@ -341,6 +349,7 @@ def launch(
         front=front is not None,
         rope=rope,
         kv=mode,
+        shared=mono.shared,
     )
     return outs
 
@@ -350,15 +359,15 @@ def scratch_views(mono, s: int) -> dict:
     (the residual after attention, fp32), `x` (the MoE input, bf16), `xq` /
     `xqs` (x in MXFP8: e4m3 codes and e8m0 bytes)."""
     from vllm.models.ergo.amd.mono import layout as L
-    from vllm.models.ergo.amd.mono.layer import scratch_layout
+    from vllm.models.ergo.amd.mono.layer import scratch_layout, shared_layout
 
-    lay = scratch_layout(
-        s,
-        mono.tp_size,
-        mono.blocks,
-        pcie_ar=getattr(mono, "pcie_ar", False),
-    )
-    raw = mono.scratch[s]
+    if mono.keys[s].split_mono:
+        lay, raw = shared_layout(s, mono.tp_size), mono.shared
+    else:
+        lay = scratch_layout(
+            s, mono.tp_size, mono.blocks, pcie_ar=getattr(mono, "pcie_ar", False)
+        )
+        raw = mono.scratch[s]
 
     def at(name, nbytes):
         off = lay[name][0]
