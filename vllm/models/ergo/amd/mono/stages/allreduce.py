@@ -8,10 +8,17 @@ above (`two_shot`): a rank pushes each column only to the column's owner
 (rank col / (H / TP)), which sums the ranks' partials in rank order and pushes
 the bf16 sum to every other rank's slot [owner] (free there: the owner pushes
 its partial of its own columns only to itself); 2 / 8 of the one-shot's
-bytes a link, one hop more. Every rank reads the same bits either way."""
+bytes a link, one hop more. Every rank reads the same bits either way.
+
+When `c["pcie_ar"]` is True (8x MI350P PCIe), `push` stages partials locally
+into `ar1_in` / `ar23_in` (`CM_DEV`), `stages.allreduce_pcie.run` performs the
+cached-IPC 2-socket collective, and `reduce_many` reads the reduced BF16 result
+from local `ar1_out` / `ar23_out` (`CM_DEV`)."""
 
 import flydsl.expr as fx
+from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import range_constexpr
+from flydsl.expr.typing import T
 
 from vllm.models.ergo.amd.mono import layout as L
 from vllm.models.ergo.amd.mono.common.sync import (
@@ -21,7 +28,7 @@ from vllm.models.ergo.amd.mono.common.sync import (
     rearm_sent,
     sent_word,
 )
-from vllm.models.ergo.amd.mono.ops import bf2_f32, bf16_pair, traced
+from vllm.models.ergo.amd.mono.ops import CM_DEV, bf2_f32, bf16_pair, rsrc, traced
 
 H = L.HIDDEN
 
@@ -43,10 +50,24 @@ def _word(src, s, t, col):
     return ((src * s + t) * H + col) // 2
 
 
+def _pcie_buf_row(c, region, t):
+    """Local scratch buffer base and row index for `region` in PCIe AR mode."""
+    if region == "ar1":
+        return c["ar1_in"], c["ar1_out"], t
+    if region == "ar2":
+        return c["ar23_in"], c["ar23_out"], t
+    return c["ar23_in"], c["ar23_out"], c["S"] + t
+
+
 @traced
 def push(c, region, t, col, vs, src=None):
     """This rank's bf16 partial pair `vs` of (token t, columns col, col + 1)
     (`src`: the partial's slot, this rank's by default)."""
+    if fx.const_expr(c.get("pcie_ar", False)):
+        in_buf, _, row = _pcie_buf_row(c, region, t)
+        w = bf16_pair(vs[0], vs[1]).bitcast(fx.Int32)
+        bo.buffer_store(w, rsrc(in_buf), (row * H + col) // 2, cache_modifier=CM_DEV)
+        return
     tp = c["tp"]
     own_cols = H // tp
     at = _word(c["rank"] if src is None else src, c["S"], t, col)
@@ -58,6 +79,21 @@ def push(c, region, t, col, vs, src=None):
             put_sent(c["peer"][region][p], at, w)
 
 
+def _pcie_read_buf_row(c, region, t):
+    """Read buffer, cache modifier, and row index for `region` in PCIe AR mode."""
+    if region == "ar1":
+        if "ar1_read" in c:
+            return c["ar1_read"], c["ar1_read_cm"], t
+        return c["ar1_out"], CM_DEV, t
+    if region == "ar2":
+        if "ar2_read" in c:
+            return c["ar2_read"], c["ar2_read_cm"], t
+        return c["ar23_out"], CM_DEV, t
+    if "ar3_read" in c:
+        return c["ar3_read"], c["ar3_read_cm"], t
+    return c["ar23_out"], CM_DEV, c["S"] + t
+
+
 @traced
 def reduce_many(c, items):
     """The fp32 sum (rank order) of every rank's pair of (token t, columns
@@ -66,6 +102,21 @@ def reduce_many(c, items):
     re-arm or pushes. A sentinel word has one reader: an item whose `t`
     repeats another thread's (a padding pass) passes `live` False and gets
     garbage. Returns [(lo, hi)]."""
+    if fx.const_expr(c.get("pcie_ar", False)):
+        out = []
+        for r, t, col, _ in items:
+            out_buf, r_cm, row = _pcie_read_buf_row(c, r, t)
+            w = fx.Int32(
+                bo.buffer_load(
+                    rsrc(out_buf),
+                    (row * H + col) // 2,
+                    vec_width=1,
+                    dtype=T.i32,
+                    cache_modifier=r_cm,
+                )
+            )
+            out.append(bf2_f32(w))
+        return out
     s, tp, rank = c["S"], c["tp"], c["rank"]
     col = items[0][2]
     own = {r: c["peer"][r + "_own"] for r, _, _, _ in items}

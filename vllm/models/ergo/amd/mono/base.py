@@ -23,13 +23,25 @@ from vllm.models.ergo.amd.mono.ops import (
     bf2_f32,
     ld_dev,
     ld_ptr64,
+    lds_barrier,
     traced,
     wave_incl_scan,
 )
 
 BLOCKS = 256
+SUPPORTED_BLOCKS = (128, 256)
 THREADS = 512
 WAVES = THREADS // 64
+
+
+def stage_barrier(c):
+    """A barrier after LDS-only work: it leaves global loads in flight on 128
+    CUs; 256 CUs keep the full barrier their timing was tuned with."""
+    if c["blocks"] == BLOCKS:
+        gpu.barrier()
+    else:
+        lds_barrier()
+
 
 PAIR_BYTES = 8  # a (value, tag) pair
 

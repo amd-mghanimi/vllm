@@ -38,7 +38,13 @@ def router_loads(c, task):
     """Router task (row group i, K part q): this wave's gate rows."""
     i, q = task // R_PARTS, task % R_PARTS
     return gemv.loads(
-        c["lane"], c["wave"], c["args"]["w_gate"], i * ROWS, R_K, ldk=H, k0=q * R_K
+        c["lane"],
+        c["wave"],
+        c["args"]["w_gate"],
+        i * ROWS,
+        R_K,
+        ldk=H,
+        k0=q * R_K,
     )
 
 
@@ -146,40 +152,61 @@ def local_route(c):
     per = E // 64
     bias = [ld(c["args"]["router_bias"], lane + 64 * i, fx.Float32) for i in range(per)]
     np_ = -(-s // WAVES)
-    tts = [wave + WAVES * p for p in range(np_)]
-    ts = [fx.min(tt, s - 1) for tt in tts]
-    got = c["poll"](
-        [(c["rlog"], t * E + lane + 64 * i, 1) for t in ts for i in range(per)]
-    )
-    css = []
-    for p in range_constexpr(np_):
-        cands = []
-        for i in range_constexpr(per):
-            g = sigmoid(got[p * per + i][0].bitcast(fx.Float32))
-            sc = g + bias[i]
-            # a NaN score ranks below every real one, so the picks are valid
-            # experts in the tie order and every expert hand-off completes
-            sc = (sc == sc).select(sc, fx.Float32(NEG))
-            cands.append((sc, fx.Int32(lane + 64 * i), g))
-        css.append(_sorted4(cands))
-    mine_e = [fx.Int32(0) for _ in range(np_)]
-    mine_w = [fx.Float32(0.0) for _ in range(np_)]
-    total = [fx.Float32(0.0) for _ in range(np_)]
-    for j in range_constexpr(TOPK):
-        for p in range_constexpr(np_):
-            e, g, css[p] = _top8_round(lane, css[p])
-            total[p] = total[p] + g
-            sel = lane == j
-            mine_e[p] = sel.select(e, mine_e[p])
-            mine_w[p] = sel.select(g, mine_w[p])
-    for p in range_constexpr(np_):
-        w = mine_w[p] / total[p] * fx.Float32(L.ROUTED_SCALE)
-        if (lane < TOPK) & (tts[p] < s):
-            fx.ptr_store(mine_e[p], rt["route"] + (ts[p] * 2 * TOPK + lane))
-            fx.ptr_store(
-                w.bitcast(fx.Int32), rt["route"] + (ts[p] * 2 * TOPK + TOPK + lane)
-            )
+    # Process 1 pass at a time when np_ > 2 (S > 16) to bound live VGPRs in `css`
+    # (~12 VGPRs/pass); keep 2-pass interleaving for S <= 16.
+    chunk = np_ if np_ <= 2 else 1
+    for p0 in range_constexpr(0, np_, chunk):
+        cnt = min(chunk, np_ - p0)
+        tts = [wave + WAVES * (p0 + q) for q in range(cnt)]
+        ts = [fx.min(tt, s - 1) for tt in tts]
+        got = c["poll"](
+            [(c["rlog"], t * E + lane + 64 * i, 1) for t in ts for i in range(per)]
+        )
+        css = []
+        for q in range_constexpr(cnt):
+            cands = []
+            for i in range_constexpr(per):
+                g = sigmoid(got[q * per + i][0].bitcast(fx.Float32))
+                sc = g + bias[i]
+                # a NaN score ranks below every real one, so the picks are valid
+                # experts in the tie order and every expert hand-off completes
+                sc = (sc == sc).select(sc, fx.Float32(NEG))
+                cands.append((sc, fx.Int32(lane + 64 * i), g))
+            css.append(_sorted4(cands))
+        mine_e = [fx.Int32(0) for _ in range(cnt)]
+        mine_w = [fx.Float32(0.0) for _ in range(cnt)]
+        total = [fx.Float32(0.0) for _ in range(cnt)]
+        for j in range_constexpr(TOPK):
+            for q in range_constexpr(cnt):
+                e, g, css[q] = _top8_round(lane, css[q])
+                total[q] = total[q] + g
+                sel = lane == j
+                mine_e[q] = sel.select(e, mine_e[q])
+                mine_w[q] = sel.select(g, mine_w[q])
+        for q in range_constexpr(cnt):
+            w = mine_w[q] / total[q] * fx.Float32(L.ROUTED_SCALE)
+            if (lane < TOPK) & (tts[q] < s):
+                fx.ptr_store(mine_e[q], rt["route"] + (ts[q] * 2 * TOPK + lane))
+                fx.ptr_store(
+                    w.bitcast(fx.Int32),
+                    rt["route"] + (ts[q] * 2 * TOPK + TOPK + lane),
+                )
     gpu.barrier()
+
+
+def kof_load(rt, idx):
+    """`kof[idx]` as Int32 (-1 or 0..TOPK-1); int8 in LDS on 128 CUs."""
+    if not rt["kof8"]:
+        return fx.ptr_load(rt["kof"] + idx)
+    return fx.ptr_load(rt["kof"] + idx).to(fx.Int32)
+
+
+def kof_store(rt, idx, val):
+    """Store Int32 `val` (-1 or 0..TOPK-1) into `kof[idx]`."""
+    if not rt["kof8"]:
+        fx.ptr_store(fx.Int32(val), rt["kof"] + idx)
+        return
+    fx.ptr_store(fx.Int32(val).to(fx.Int8), rt["kof"] + idx)
 
 
 @traced
@@ -204,14 +231,16 @@ def load_union(c, tpx=False):
     for i in range_constexpr((slots * sp + THREADS - 1) // THREADS):
         j = tid + THREADS * i
         if j < slots * sp:
-            fx.ptr_store(fx.Int32(-1), rt["kof"] + j)
+            kof_store(rt, j, -1)
     if tid < local:
         fx.ptr_store(fx.Int32(0), rt["flag"] + tid)
     gpu.barrier()
-    if tid < s * TOPK:
-        le = fx.ptr_load(rt["route"] + ((tid // TOPK) * 2 * TOPK + tid % TOPK)) - off
-        if (le >= 0) & (le < local):
-            fx.ptr_store(fx.Int32(1), rt["flag"] + le)
+    for i in range_constexpr(-(-(s * TOPK) // THREADS)):
+        j = tid + THREADS * i
+        if j < s * TOPK:
+            le = fx.ptr_load(rt["route"] + ((j // TOPK) * 2 * TOPK + j % TOPK)) - off
+            if (le >= 0) & (le < local):
+                fx.ptr_store(fx.Int32(1), rt["flag"] + le)
     gpu.barrier()
     f = fx.Int32(0)
     if tid < local:
@@ -222,12 +251,14 @@ def load_union(c, tpx=False):
         fx.ptr_store(slot, rt["flag"] + tid)
         fx.ptr_store(fx.Int32(tid), rt["expert"] + slot)
     gpu.barrier()
-    if tid < s * TOPK:
-        t, k = tid // TOPK, tid % TOPK
-        le = fx.ptr_load(rt["route"] + (t * 2 * TOPK + k)) - off
-        if (le >= 0) & (le < local):
-            sl = fx.ptr_load(rt["flag"] + le)
-            fx.ptr_store(fx.Int32(k), rt["kof"] + (sl * sp + t))
+    for i in range_constexpr(-(-(s * TOPK) // THREADS)):
+        j = tid + THREADS * i
+        if j < s * TOPK:
+            t, k = j // TOPK, j % TOPK
+            le = fx.ptr_load(rt["route"] + (t * 2 * TOPK + k)) - off
+            if (le >= 0) & (le < local):
+                sl = fx.ptr_load(rt["flag"] + le)
+                kof_store(rt, sl * sp + t, k)
     gpu.barrier()
     return uniform(tot)
 

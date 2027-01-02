@@ -100,8 +100,14 @@ def fp8x2(a, b, code):
 # ---------------------------------------------------------------- wo
 def o_loads(c, rg):
     """Wo rows 16 rg .. (K = CORE): this wave's weights."""
-    return gemv.loads(c["lane"], c["wave"], c["args"]["w_o"], rg * L.ROWS, c["core"],
-                      packed=c["packed"]["w_o"])  # fmt: skip
+    return gemv.loads(
+        c["lane"],
+        c["wave"],
+        c["args"]["w_o"],
+        rg * L.ROWS,
+        c["core"],
+        packed=c["packed"]["w_o"],
+    )
 
 
 @traced
@@ -116,13 +122,8 @@ def stage_o(c, rg, ops):
         c["red"],
         c["core"],
     )
-    if fx.const_expr(s <= L.TILE_M):
-        xrow = core + gemv.LDS_PAD
-        accs = [gemv.mfmas(lane, wave, c["xl"], xrow, core, s, ops)]
-    else:
-        accs = gemv.mfmas_global_tiles(
-            lane, wave, c["args"]["core"], core, 0, core, s, ops
-        )
+    xrow = core + gemv.LDS_PAD
+    accs = [gemv.mfmas(lane, wave, c["xl"], xrow, core, s, ops)]
     for tm in range_constexpr(len(accs)):
         fx.ptr_store(accs[tm], red + (wave * 64 + lane) * 4)
         gpu.barrier()
@@ -137,33 +138,31 @@ def stage_o(c, rg, ops):
 
 
 def o_issue(c):
-    """The core rows (16 B a thread, when s <= 16) and this CTA's wo weights
-    (rows 16 (bid + 256 j) ..), issued first: loads return in issue order, so
-    a prefetch issued after them does not hold them back."""
-    s, tid, core_k = c["S"], c["tid"], c["core"]
-    if s <= L.TILE_M:
-        words = s * core_k // 8
-        core = [
-            fx.Vector(
-                bo.buffer_load(
-                    rsrc(c["args"]["core"]),
-                    fx.min(tid + 512 * i, words - 1) * 4,
-                    vec_width=4,
-                    dtype=T.i32,
-                )
+    """The core rows (16 B a thread, when s <= 16) and this CTA's first pair of
+    wo weights (rows 16 (bid + blocks j) ..), issued first: loads return in
+    issue order, so a prefetch issued after them does not hold them back."""
+    s, tid, core_k, blocks = c["S"], c["tid"], c["core"], c["blocks"]
+    words = s * core_k // 8
+    core = [
+        fx.Vector(
+            bo.buffer_load(
+                rsrc(c["args"]["core"]),
+                fx.min(tid + 512 * i, words - 1) * 4,
+                vec_width=4,
+                dtype=T.i32,
             )
-            for i in range(-(-words // 512))
-        ]
-    else:
-        core = []
-    return core, [o_loads(c, c["bid"] + 256 * j) for j in range(2)]
+        )
+        for i in range(-(-words // 512))
+    ]
+    return core, [o_loads(c, c["bid"] + blocks * j) for j in range(2)]
 
 
 @traced
 def run_oproj(c, issued):
     """This CTA's wo tasks on the core rows (`o_issue`'s loads); fused on one
-    LDS read and dual `red` buffer at s <= 16."""
-    s, tid, bid, lane, wave, red, core_k = (
+    LDS read and dual `red` buffer at s <= 16 (2 row groups at 256 CUs, 4 at
+    128 CUs in two pipelined pairs)."""
+    s, tid, bid, lane, wave, red, core_k, blocks = (
         c["S"],
         c["tid"],
         c["bid"],
@@ -171,22 +170,32 @@ def run_oproj(c, issued):
         c["wave"],
         c["red"],
         c["core"],
+        c["blocks"],
     )
+    o_per = (H // L.ROWS) // blocks
     core, oops = issued
-    if const_expr(s <= L.TILE_M):
-        words = s * core_k // 8
-        xrow = core_k + gemv.LDS_PAD
-        for i in range_constexpr(len(core)):
-            e = fx.min(tid + 512 * i, words - 1)
-            if tid + 512 * i < words:
-                fx.ptr_store(
-                    core[i],
-                    c["xl"] + (e // (core_k // 8) * xrow + e % (core_k // 8) * 8) // 2,
-                )
-        gpu.barrier()
-        per, n = gemv.chunks(core_k)
-        g = lane // L.ROWS
-        t = fx.min(lane % L.ROWS, s - 1)
+    words = s * core_k // 8
+    xrow = core_k + gemv.LDS_PAD
+    for i in range_constexpr(len(core)):
+        e = fx.min(tid + 512 * i, words - 1)
+        if tid + 512 * i < words:
+            fx.ptr_store(
+                core[i],
+                c["xl"] + (e // (core_k // 8) * xrow + e % (core_k // 8) * 8) // 2,
+            )
+    gpu.barrier()
+    per, n = gemv.chunks(core_k)
+    g = lane // L.ROWS
+    t = fx.min(lane % L.ROWS, s - 1)
+    red_stride = WAVES * 64 * 4
+    half_thr = s * (L.ROWS // 2)
+    cur = oops
+    for p in range_constexpr(0, o_per, 2):
+        if const_expr(p + 2 < o_per):
+            nxt = [
+                o_loads(c, bid + blocks * (p + 2)),
+                o_loads(c, bid + blocks * (p + 3)),
+            ]
         acc0 = fx.Vector.filled(4, 0.0, fx.Float32)
         acc1 = fx.Vector.filled(4, 0.0, fx.Float32)
         for i in range_constexpr(per):
@@ -202,29 +211,31 @@ def run_oproj(c, issued):
                 )
                 if const_expr(gemv.const_live(per, n)):
                     xb = fx.Vector.from_elements(
-                        [live.select(xb[d], fx.Int32(0)) for d in range(4)], fx.Int32
+                        [live.select(xb[d], fx.Int32(0)) for d in range(4)],
+                        fx.Int32,
                     )
                 xbf = xb.bitcast(fx.BFloat16)
-                acc0 = mfma_bf16(oops[0][i][q].bitcast(fx.BFloat16), xbf, acc0)
-                acc1 = mfma_bf16(oops[1][i][q].bitcast(fx.BFloat16), xbf, acc1)
-        red_stride = WAVES * 64 * 4
+                acc0 = mfma_bf16(cur[0][i][q].bitcast(fx.BFloat16), xbf, acc0)
+                acc1 = mfma_bf16(cur[1][i][q].bitcast(fx.BFloat16), xbf, acc1)
         fx.ptr_store(acc0, red + (wave * 64 + lane) * 4)
         fx.ptr_store(acc1, red + (red_stride + (wave * 64 + lane) * 4))
         gpu.barrier()
-        half_thr = s * (L.ROWS // 2)
         if tid < 2 * half_thr:
             j = tid // half_thr
             rem = tid % half_thr
             i, rp = rem // (L.ROWS // 2), rem % (L.ROWS // 2)
-            rg = bid + 256 * j
+            rg = bid + blocks * (p + j)
             rptr = red + j * red_stride
             v0 = bf16_round(row_sum(rptr, 2 * rp, i))
             v1 = bf16_round(row_sum(rptr, 2 * rp + 1, i))
             AR.push(c, "ar1", i, rg * L.ROWS + 2 * rp, [v0, v1])
         gpu.barrier()
-        return
-    for j in range_constexpr(len(oops)):
-        stage_o(c, bid + 256 * j, oops[j])
+        if const_expr(p + 2 < o_per):
+            cur = nxt
+    return
+    for j in range_constexpr(o_per):
+        op = oops[j] if j < 2 else o_loads(c, bid + blocks * j)
+        stage_o(c, bid + blocks * j, op)
 
 
 # ---------------------------------------------------------------- row sums
@@ -247,10 +258,11 @@ def _put_stats(c, region, j, t, mine, vals):
 
 
 def folds(c):
-    """At two-shot widths the column owner's task computes the row sums from
+    """At two-shot xGMI widths the column owner's task computes the row sums from
     the sum it broadcasts and pushes them to every rank (`push_stats`): no
-    separate stats round."""
-    return AR.two_shot(c["S"])
+    separate stats round. Under PCIe AR every rank already holds the full
+    reduced tensor locally, so stats stay 100% local in scratch."""
+    return (not c.get("pcie_ar", False)) and AR.two_shot(c["S"])
 
 
 @traced
@@ -344,16 +356,22 @@ def stage_attn_boundary(c, j):
     bc0, bc1 = _f2(a["attn_bc"], col)
     rc0, rc1 = _f2(a["attn_rc"], col)
     p0, p1 = bc0 * pw0, bc1 * pw1
+    stream_pcie = c.get("pcie_ar", False) and np_ > 2
     br = []
-    got = _reduce_passes(c, ("ar1",), col)
+    if const_expr(not stream_pcie):
+        got = _reduce_passes(c, ("ar1",), col)
     for p in range_constexpr(np_):
         tt = tid // 64 + WAVES * p
         t = fx.min(tt, s - 1)
         x0, x1 = _f2(a["residual"], t * H + col)
-        lo, hi = got[p][0]
+        if const_expr(stream_pcie):
+            lo, hi = AR.reduce_many(c, [("ar1", t, col, tt < s)])[0]
+        else:
+            lo, hi = got[p][0]
         b0, b1 = bf16_round(lo), bf16_round(hi)
         q0, q1 = rc0 * x0, rc1 * x1
-        br.append((b0, b1, x0, x1))
+        if const_expr(not stream_pcie):
+            br.append((b0, b1, x0, x1))
         sums = [b0 * b0 + b1 * b1, p0 * p0 * b0 * b0 + p1 * p1 * b1 * b1,
                 p0 * b0 * q0 + p1 * b1 * q1, q0 * q0 + q1 * q1]  # fmt: skip
         if const_expr(folds(c)):
@@ -374,7 +392,12 @@ def stage_attn_boundary(c, j):
             + fx.Float32(2.0) * r1 * _stat(c, t, 2)
             + _stat(c, t, 3),
         )
-        b0, b1, x0, x1 = br[p]
+        if const_expr(stream_pcie):
+            lo, hi = AR.reduce_many(c, [("ar1", t, col, tt < s)])[0]
+            b0, b1 = bf16_round(lo), bf16_round(hi)
+            x0, x1 = _f2(a["residual"], t * H + col)
+        else:
+            b0, b1, x0, x1 = br[p]
         z0 = bc0 * (b0 * r1 * pw0) + rc0 * x0
         z1 = bc1 * (b1 * r1 * pw1) + rc1 * x1
         y0, y1 = bf16_round(z0 * r2 * fw0), bf16_round(z1 * r2 * fw1)
@@ -414,7 +437,8 @@ def stage_attn_boundary(c, j):
 @traced
 def wait_x(c):
     """Every boundary task's XQF: x (XBUF, XQ, XQS) is complete."""
-    if c["tid"] < NRED:
+    n = NRED
+    if c["tid"] < n:
         c["poll"]([(CP.mine(c, "xqf"), c["tid"], 1)])
     gpu.barrier()
 
@@ -438,17 +462,25 @@ def stage_ffn_boundary(c, j):
     bc0, bc1 = _f2(a["ffn_bc"], col)
     rc0, rc1 = _f2(a["ffn_rc"], col)
     p0, p1 = bc0 * pw0, bc1 * pw1
+    stream_pcie = c.get("pcie_ar", False) and np_ > 2
     vals = []
-    got = _reduce_passes(c, ("ar2", "ar3"), col)
+    if const_expr(not stream_pcie):
+        got = _reduce_passes(c, ("ar2", "ar3"), col)
     for p in range_constexpr(np_):
         tt = tid // 64 + WAVES * p
         t = fx.min(tt, s - 1)
         x0, x1 = _f2(c["res1"], t * H + col)
-        (s0, s1), (g0, g1) = got[p]
+        if const_expr(stream_pcie):
+            (s0, s1), (g0, g1) = AR.reduce_many(
+                c, [("ar2", t, col, tt < s), ("ar3", t, col, tt < s)]
+            )
+        else:
+            (s0, s1), (g0, g1) = got[p]
         s0, s1, g0, g1 = bf16_round(s0), bf16_round(s1), bf16_round(g0), bf16_round(g1)
         n0, n1 = s0 * ss0, s1 * ss1
         q0, q1 = rc0 * x0, rc1 * x1
-        vals.append((s0, s1, g0, g1, x0, x1))
+        if const_expr(not stream_pcie):
+            vals.append((s0, s1, g0, g1, x0, x1))
         pp0, pp1 = p0 * p0, p1 * p1
         sums = [s0 * s0 + s1 * s1, g0 * g0 + g1 * g1, g0 * n0 + g1 * n1,
                 n0 * n0 + n1 * n1, pp0 * g0 * g0 + pp1 * g1 * g1,
@@ -485,7 +517,15 @@ def stage_ffn_boundary(c, j):
             + _stat(c, t, 9)
         )
         r5 = _rsq(c, zz)
-        s0, s1, g0, g1, x0, x1 = vals[p]
+        if const_expr(stream_pcie):
+            (s0, s1), (g0, g1) = AR.reduce_many(
+                c, [("ar2", t, col, tt < s), ("ar3", t, col, tt < s)]
+            )
+            s0, s1 = bf16_round(s0), bf16_round(s1)
+            g0, g1 = bf16_round(g0), bf16_round(g1)
+            x0, x1 = _f2(c["res1"], t * H + col)
+        else:
+            s0, s1, g0, g1, x0, x1 = vals[p]
         b0 = bf16_round(g0 + bf16_round(s0 * r3 * ss0))
         b1 = bf16_round(g1 + bf16_round(s1 * r3 * ss1))
         z0 = bc0 * (b0 * r4 * pw0) + rc0 * x0

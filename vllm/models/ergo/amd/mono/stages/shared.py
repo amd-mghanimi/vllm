@@ -11,12 +11,13 @@ from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import T
 
 from vllm.models.ergo.amd.mono import layout as L
-from vllm.models.ergo.amd.mono.base import WAVES, row_sum
+from vllm.models.ergo.amd.mono.base import BLOCKS, WAVES, row_sum, stage_barrier
 from vllm.models.ergo.amd.mono.common import copies as CP
 from vllm.models.ergo.amd.mono.ops import (
     CM_DEV,
     bf16_pair,
     bf16_round,
+    lds_barrier,
     mfma_bf16,
     rsrc,
     traced,
@@ -33,6 +34,63 @@ UP_CTAS = 128  # CTAs 128 .. 255
 
 def up_groups(tp: int = L.TP) -> int:
     return L.si(tp) // ROWS  # 64 (TP8), 128 (TP4)
+
+
+def up_ctas(blocks: int = BLOCKS) -> int:
+    """CTAs executing shared_up (128 at 256 CUs, 64 folded after router at 128 CUs)."""
+    return UP_CTAS if blocks == BLOCKS else L.NRED
+
+
+@traced
+def stage_up_folded(c, cta_idx):
+    """Self-contained shared_up on 64 CTAs (128-CU mode, CTAs 64..127 after router):
+    each CTA runs `up_groups(tp) // 64` groups (1 at TP8, 2 at TP4), computing both
+    K halves sequentially with zero SPART mailbox traffic."""
+    s, tid, lane, wave, red, si = (
+        c["S"],
+        c["tid"],
+        c["lane"],
+        c["wave"],
+        c["red"],
+        c["si"],
+    )
+    uctas = up_ctas(c["blocks"])
+    ng = up_groups(c["tp"]) // uctas
+    for g_idx in range_constexpr(ng):
+        rg = cta_idx + g_idx * uctas
+        ops0 = _wloads(c, "w_su", si, rg * ROWS, UP_K, ldk=H, k0=0)
+        ops1 = _wloads(c, "w_su", si, rg * ROWS, UP_K, ldk=H, k0=UP_K)
+        ops0 = _bf(c, "w_su", ops0)
+        accs0 = gemv.mfmas_global_tiles(lane, wave, c["xbuf"], H, 0, UP_K, s, ops0)
+        ops1 = _bf(c, "w_su", ops1)
+        accs1 = gemv.mfmas_global_tiles(lane, wave, c["xbuf"], H, UP_K, UP_K, s, ops1)
+        accs = [
+            fx.Vector.from_elements(
+                [accs0[tm][d] + accs1[tm][d] for d in range(4)], fx.Float32
+            )
+            for tm in range(len(accs0))
+        ]
+        for tm in range_constexpr(len(accs)):
+            fx.ptr_store(accs[tm], red + (wave * 64 + lane) * 4)
+            lds_barrier()
+            t_cnt = min(L.TILE_M, s - tm * L.TILE_M)
+            if tid < (ROWS // 2) * t_cnt:
+                rp, ti = tid % (ROWS // 2), tid // (ROWS // 2)
+                t = tm * L.TILE_M + ti
+                vs = []
+                for d in range_constexpr(2):
+                    v = bf16_round(row_sum(red, 2 * rp + d, ti))
+                    v = fx.max(v, fx.Float32(0.0))
+                    vs.append(v * v)
+                bo.buffer_store(
+                    bf16_pair(vs[0], vs[1]).bitcast(fx.Int32),
+                    rsrc(c["hs"]),
+                    (t * si + rg * ROWS + 2 * rp) // 2,
+                    cache_modifier=CM_DEV,
+                )
+            lds_barrier()
+        CP.publish(c, "hsf", rg)
+        gpu.barrier()
 
 
 def up_loads(c, cta_idx):
@@ -173,9 +231,11 @@ def wait_hs(c):
 
 
 @traced
-def stage_down_pair(c, rg0, rg1, dops):
-    """Both shared-down row groups (rg0, rg1) on ONE read of HS -> bf16
-    partials -> every rank's AR2 (dual red buffer at s <= 16)."""
+def stage_down_pair(c, rg0, rg1, dops, nxt_rgs=None):
+    """Both shared-down row groups (rg0, rg1) on ONE batched read of HS -> bf16
+    partials -> every rank's AR2. If `nxt_rgs=(n0, n1)` is given, prefetches
+    the next pair's `w_sd` RIGHT AFTER the `hs` MFMAs (so `nxt` never stalls
+    `hs` loads in `VM_CNT`, while flying 100% under the LDS reduction!)."""
     s, tid, lane, wave, red, si = (
         c["S"],
         c["tid"],
@@ -195,17 +255,21 @@ def stage_down_pair(c, rg0, rg1, dops):
         for q in range_constexpr(4):
             w0 = dops[0][i][q].bitcast(fx.BFloat16)
             w1 = dops[1][i][q].bitcast(fx.BFloat16)
-            for tm in range_constexpr(nt):
-                t = fx.min(tm * L.TILE_M + lane % ROWS, s - 1)
-                xb = fx.Vector(
+            xbs = [
+                fx.Vector(
                     bo.buffer_load(
                         r_x,
-                        (t * si + kk + 32 * q) // 2,
+                        (fx.min(tm * L.TILE_M + lane % ROWS, s - 1) * si + kk + 32 * q)
+                        // 2,
                         vec_width=4,
                         dtype=T.i32,
                         cache_modifier=CM_DEV,
                     )
                 )
+                for tm in range_constexpr(nt)
+            ]
+            for tm in range_constexpr(nt):
+                xb = xbs[tm]
                 if const_expr(gemv.const_live(per, n)):
                     live = wave + WAVES * i < n
                     xb = fx.Vector.from_elements(
@@ -214,34 +278,61 @@ def stage_down_pair(c, rg0, rg1, dops):
                 xbf = xb.bitcast(fx.BFloat16)
                 accs[tm][0] = mfma_bf16(w0, xbf, accs[tm][0])
                 accs[tm][1] = mfma_bf16(w1, xbf, accs[tm][1])
+    nxt_ops = (
+        [down_loads(c, nxt_rgs[0]), down_loads(c, nxt_rgs[1])]
+        if const_expr(nxt_rgs is not None)
+        else None
+    )
     red_stride = WAVES * 64 * 4
-    if const_expr(s <= L.TILE_M):
-        fx.ptr_store(accs[0][0], red + (wave * 64 + lane) * 4)
-        fx.ptr_store(accs[0][1], red + (red_stride + (wave * 64 + lane) * 4))
-        gpu.barrier()
-        half_thr = s * (ROWS // 2)
-        if tid < 2 * half_thr:
-            j = tid // half_thr
-            rem = tid % half_thr
-            i, rp = rem // (ROWS // 2), rem % (ROWS // 2)
-            rgd = (j == 0).select(rg0, rg1)
-            rptr = red + j * red_stride
-            v0 = bf16_round(row_sum(rptr, 2 * rp, i))
-            v1 = bf16_round(row_sum(rptr, 2 * rp + 1, i))
-            AR.push(c, "ar2", i, rgd * ROWS + 2 * rp, [v0, v1])
-        gpu.barrier()
-        return
-    for tm in range_constexpr(nt):
-        t_cnt = min(L.TILE_M, s - tm * L.TILE_M)
-        for j, rgd in ((0, rg0), (1, rg1)):
-            fx.ptr_store(accs[tm][j], red + (wave * 64 + lane) * 4)
-            gpu.barrier()
-            if tid < t_cnt * (ROWS // 2):
-                i, rp = tid // (ROWS // 2), tid % (ROWS // 2)
-                v0 = bf16_round(row_sum(red, 2 * rp, i))
-                v1 = bf16_round(row_sum(red, 2 * rp + 1, i))
-                AR.push(c, "ar2", tm * L.TILE_M + i, rgd * ROWS + 2 * rp, [v0, v1])
-            gpu.barrier()
+    fx.ptr_store(accs[0][0], red + (wave * 64 + lane) * 4)
+    fx.ptr_store(accs[0][1], red + (red_stride + (wave * 64 + lane) * 4))
+    stage_barrier(c)
+    half_thr = s * (ROWS // 2)
+    if tid < 2 * half_thr:
+        j = tid // half_thr
+        rem = tid % half_thr
+        i, rp = rem // (ROWS // 2), rem % (ROWS // 2)
+        rgd = (j == 0).select(rg0, rg1)
+        rptr = red + j * red_stride
+        v0 = bf16_round(row_sum(rptr, 2 * rp, i))
+        v1 = bf16_round(row_sum(rptr, 2 * rp + 1, i))
+        AR.push(c, "ar2", i, rgd * ROWS + 2 * rp, [v0, v1])
+    stage_barrier(c)
+    return nxt_ops
+
+
+@traced
+def run_down_folded64(c, cta_idx, dops):
+    """All 8 shared-down row groups of CTA `cta_idx` when 64 CTAs run them."""
+    cur = dops
+    for p in range_constexpr(0, 8, 2):
+        nxt_rgs = (
+            (cta_idx + 64 * (p + 2), cta_idx + 64 * (p + 3))
+            if const_expr(p + 2 < 8)
+            else None
+        )
+        cur = stage_down_pair(
+            c, cta_idx + 64 * p, cta_idx + 64 * (p + 1), cur, nxt_rgs=nxt_rgs
+        )
+
+
+@traced
+def run_down_groups(c, dops):
+    """All shared-down row groups of this CTA (2 at 256 CUs, 4 at 128 CUs in
+    two pipelined pairs) -> bf16 partials -> every rank's AR2."""
+    bid, blocks = c["bid"], c["blocks"]
+    n_groups = DOWN_TASKS // blocks
+    cur = dops
+    for p in range_constexpr(0, n_groups, 2):
+        if const_expr(p + 2 < n_groups):
+            nxt = [
+                down_loads(c, bid + blocks * (p + 2)),
+                down_loads(c, bid + blocks * (p + 3)),
+            ]
+            stage_down_pair(c, bid + blocks * p, bid + blocks * (p + 1), cur)
+            cur = nxt
+        else:
+            stage_down_pair(c, bid + blocks * p, bid + blocks * (p + 1), cur)
 
 
 @traced

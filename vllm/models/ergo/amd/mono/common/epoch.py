@@ -55,7 +55,7 @@ def epoch_end(c, epoch, ep, reset=None):
     """CTA 0: once every CTA marked the epoch, run `reset()` and move the epoch on."""
     if c["bid"] == 0:
         tid = c["tid"]
-        if tid < BLOCKS:
+        if tid < c.get("blocks", BLOCKS):
             r = rsrc(epoch)
 
             def load_mark():
