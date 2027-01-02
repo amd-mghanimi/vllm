@@ -164,6 +164,62 @@ def test_every_reason_is_reported(refusals, monkeypatch):
     ], got
 
 
+@pytest.mark.parametrize(
+    "cus, blocks, refused",
+    [
+        (64, 128, True),
+        (128, 128, False),
+        (256, 256, False),
+    ],
+)
+def test_device_refusals_and_blocks_by_cu_count(monkeypatch, cus, blocks, refused):
+    from vllm.platforms import current_platform, rocm
+
+    monkeypatch.setattr(rocm, "get_cdna_version", lambda: 4)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(
+        current_platform, "num_compute_units", lambda idx=0: cus, raising=False
+    )
+    got = runtime._device_refusals()
+    if refused:
+        assert len(got) == 1 and f"the GPU has {cus}" in got[0], got
+    else:
+        assert got == [], got
+    assert runtime._device_blocks() == blocks
+
+
+@pytest.mark.parametrize(
+    "tp, blocks, env_val, link_val, expected",
+    [
+        (4, 128, None, True, False),
+        (4, 128, "1", True, False),
+        (8, 128, "1", False, True),
+        (8, 256, "1", False, True),
+        (8, 128, "0", True, False),
+        (8, 128, "false", True, False),
+        (8, 128, "", True, False),
+        (8, 128, None, True, True),
+        (8, 256, None, True, True),
+        (8, 128, None, False, False),
+        (8, 256, None, False, False),
+        (8, 128, None, None, True),
+        (8, 256, None, None, False),
+    ],
+)
+def test_use_pcie_ar_auto_detect_and_env_override(
+    monkeypatch, tp, blocks, env_val, link_val, expected
+):
+    from vllm.models.ergo.amd.mono.common import peer
+
+    if env_val is None:
+        monkeypatch.delenv("VLLM_ERGO_MONO_PCIE_AR", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_ERGO_MONO_PCIE_AR", env_val)
+    monkeypatch.setattr(peer, "is_pcie_link", lambda src=0, dst=1: link_val)
+    assert runtime._use_pcie_ar(tp, blocks) is expected
+
+
 # ---------------------------------------------------------------- KV insert
 
 
@@ -396,7 +452,8 @@ def test_expert_addressing_matches_aiters_shuffle():
 
 
 @pytest.mark.parametrize("tp", [4, 8])
-def test_scratch_and_peer_regions_do_not_overlap(tp):
+@pytest.mark.parametrize("blocks", [128, 256])
+def test_scratch_and_peer_regions_do_not_overlap(tp, blocks):
     pytest.importorskip("flydsl")
     from vllm.models.ergo.amd.mono.common import guard
     from vllm.models.ergo.amd.mono.layer import (
@@ -407,24 +464,127 @@ def test_scratch_and_peer_regions_do_not_overlap(tp):
     )
 
     for lay, start in [
-        (scratch_layout(s, tp), 0) for s in range(1, runtime.MAX_ROWS + 1)
-    ] + [(peer_layout(tp), guard.FLAG_BYTES)]:
+        (scratch_layout(s, tp, blocks), 0) for s in range(1, runtime.MAX_ROWS + 1)
+    ] + [(peer_layout(tp, blocks), guard.FLAG_BYTES)]:
         spans = sorted(lay.values())
         assert spans[0][0] >= start
         assert all(o % 8 == 0 for o, _ in spans)
         assert all(a + n <= b for (a, n), (b, _) in zip(spans, spans[1:])), spans
-    assert peer_buffer_bytes(tp) >= guard.FLAG_BYTES + 2 * (
-        scratch_bytes(peer_layout(tp)) - guard.FLAG_BYTES
+    assert peer_buffer_bytes(tp, blocks) >= guard.FLAG_BYTES + 2 * (
+        scratch_bytes(peer_layout(tp, blocks)) - guard.FLAG_BYTES
     )
+
+
+def test_pcie_ar_dual_region_peer_and_scratch_layout(monkeypatch):
+    """PCIe AR splits peer IPC into uncached posted flags + fine-grained
+    payload (`addresses = [flag_addrs..., payload_addrs...]`) and stages local
+    partials in non-overlapping `ar1_*` / `ar23_*` scratch regions."""
+    pytest.importorskip("flydsl")
+    from vllm.models.ergo.amd.mono.common import guard, peer
+    from vllm.models.ergo.amd.mono.layer import (
+        PCIE_BUFFERS,
+        PCIE_MAILBOXES,
+        peer_buffer_bytes,
+        peer_payload_bytes,
+        scratch_layout,
+    )
+    from vllm.models.ergo.amd.mono.stages import allreduce_pcie as AR_PCIE
+
+    flag_bytes = peer_buffer_bytes(8, 128, pcie_ar=True)
+    pay_bytes = peer_payload_bytes(pcie_ar=True)
+    assert flag_bytes == AR_PCIE.flag_buffer_bytes()
+    assert flag_bytes >= guard.FLAG_BYTES
+    assert peer_payload_bytes(pcie_ar=False) == 0
+    assert pay_bytes == AR_PCIE.payload_buffer_bytes(L.MAX_TOKENS) and pay_bytes > 0
+
+    for s in range(1, runtime.MAX_ROWS + 1):
+        lay = scratch_layout(s, 8, 128, pcie_ar=True)
+        for name in PCIE_MAILBOXES + PCIE_BUFFERS:
+            assert name in lay and lay[name][1] > 0, (s, name)
+        spans = sorted(lay.values())
+        assert all(o % 8 == 0 for o, _ in spans)
+        assert all(a + n <= b for (a, n), (b, _) in zip(spans, spans[1:])), spans
+
+    # Verify PeerBuffer dual-region address table layout without requiring GPUs.
+    alloc_calls: list[tuple[int, int]] = []
+
+    def fake_alloc(nbytes: int, flags: int = peer._DEVICE_MALLOC_UNCACHED) -> int:
+        alloc_calls.append((nbytes, flags))
+        return 0x1000_0000 if flags == peer._DEVICE_MALLOC_UNCACHED else 0x2000_0000
+
+    monkeypatch.setattr(peer, "_alloc", fake_alloc)
+    monkeypatch.setattr(
+        peer.torch,
+        "as_tensor",
+        lambda obj, device=None: torch.zeros(
+            obj.__cuda_array_interface__["shape"], dtype=torch.uint8
+        ),
+    )
+    buf = peer.PeerBuffer(
+        flag_bytes,
+        group=None,
+        rank=0,
+        npes=1,
+        device=torch.device("cpu"),
+        payload_bytes=pay_bytes,
+    )
+    try:
+        assert alloc_calls == [
+            (flag_bytes, peer._DEVICE_MALLOC_UNCACHED),
+            (pay_bytes, peer._DEVICE_MALLOC_FINEGRAINED),
+        ]
+        assert buf.addresses.tolist() == [0x1000_0000, 0x2000_0000]
+    finally:
+        # Clear without pushing fake pointers into `_RETIRED`.
+        buf.local = 0
+        buf.payload_local = 0
+
+
+def test_pcie_ar_worker_flags_fit():
+    """Every all-reduce worker's flag and counter lies inside its buffer, and
+    the xGMI peer buffer keeps its size."""
+    pytest.importorskip("flydsl")
+    from vllm.models.ergo.amd.mono.common import guard
+    from vllm.models.ergo.amd.mono.layer import (
+        S_MAX,
+        peer_buffer_bytes,
+        scratch_layout,
+    )
+    from vllm.models.ergo.amd.mono.stages import allreduce_pcie as AR_PCIE
+
+    assert AR_PCIE.MAX_AR_CTAS == 32
+    assert [AR_PCIE.ar_ctas(rows) for rows in (1, 7, 16, 32)] == [4, 4, 8, 32]
+
+    # Worst-case flag offset (slot=3, stage=2, cta=31, local=3) fits in PeerBuffer
+    flag_bytes = peer_buffer_bytes(8, 128, pcie_ar=True)
+    max_flag_i32 = (
+        ((AR_PCIE.NUM_SLOTS - 1) * 3 + 2) * AR_PCIE.MAX_AR_CTAS
+        + (AR_PCIE.MAX_AR_CTAS - 1)
+    ) * AR_PCIE.FLAG_STRIDE_I32 + 3
+    assert guard.FLAG_BYTES + (max_flag_i32 + 1) * 4 <= flag_bytes
+
+    # Worst-case XCD arrival counter fits in scratch
+    lay = scratch_layout(S_MAX, 8, 128, pcie_ar=True)
+    max_ctr_idx = (((AR_PCIE.NUM_SLOTS - 1) * 3 + 2) * 8 + 3) * 16
+    assert (max_ctr_idx + 1) * 4 <= lay["ar_xcd_ctr"][1]
+    for done_name in ("ar1_done", "ar2_done", "ar23_done"):
+        assert lay[done_name][1] >= AR_PCIE.MAX_AR_CTAS * 8
+
+    xgmi_bytes = peer_buffer_bytes(8, 256, pcie_ar=False)
+    assert 50 * 1024 * 1024 <= xgmi_bytes < 60 * 1024 * 1024, xgmi_bytes
 
 
 @pytest.mark.parametrize(
     "over, what",
     [
         ({"tokens": 0}, "rows"),
+        ({"tokens": 17, "blocks": 128, "pcie_ar": True}, "rows"),
         ({"tokens": L.MAX_TOKENS + 1}, "rows"),
         ({"tp": 2}, "tp 2"),
+        ({"blocks": 64}, "blocks 64"),
         ({"tokens": 16, "tpx": True}, "TPX takes"),
+        ({"tp": 4, "pcie_ar": True}, "pcie_ar requires TP8 without TPX"),
+        ({"tpx": True, "pcie_ar": True}, "pcie_ar requires TP8 without TPX"),
     ],
 )
 def test_unbuildable_launches_are_refused(over, what):
@@ -435,6 +595,7 @@ def test_unbuildable_launches_are_refused(over, what):
         build_layer(LayerBuild(**{"tokens": 7, **over}))
 
 
+@pytest.mark.parametrize("blocks", [128, 256])
 @pytest.mark.parametrize(
     "key",
     [
@@ -449,7 +610,7 @@ def test_unbuildable_launches_are_refused(over, what):
         dict(tokens=7, tp=4),
     ],
 )
-def test_launch_compiles(key, monkeypatch):
+def test_launch_compiles(key, blocks, monkeypatch):
     """The builds the recipe and its options take compile for gfx950 (no
     launch: the GPU tests run them), on any host: FlyDSL's own target
     override."""
@@ -457,5 +618,49 @@ def test_launch_compiles(key, monkeypatch):
     from vllm.models.ergo.amd.mono.layer import ABI, LayerBuild, build_layer
 
     monkeypatch.setenv("FLYDSL_GPU_ARCH", "gfx950")
-    launch = build_layer(LayerBuild(**{"kv_block_size": 64, "eps": 1e-12, **key}))
+    launch = build_layer(
+        LayerBuild(**{"kv_block_size": 64, "eps": 1e-12, "blocks": blocks, **key})
+    )
+    flyc.compile(launch, *[0] * len(ABI), compile_only=True)
+
+
+@pytest.mark.parametrize("tokens", [1, 7, 8, 14, 16])
+def test_pcie_ar_launch_compiles(tokens, monkeypatch):
+    """128-CU TP8 cached-IPC 2-socket PCIe all-reduce builds compile for gfx950
+    at the single launch's widths."""
+    flyc = pytest.importorskip("flydsl.compiler")
+    from vllm.models.ergo.amd.mono.layer import ABI, LayerBuild, build_layer
+
+    monkeypatch.setenv("FLYDSL_GPU_ARCH", "gfx950")
+    launch = build_layer(
+        LayerBuild(
+            tokens=tokens,
+            tp=8,
+            blocks=128,
+            kv_block_size=64,
+            eps=1e-12,
+            pcie_ar=True,
+        )
+    )
+    flyc.compile(launch, *[0] * len(ABI), compile_only=True)
+
+
+@pytest.mark.parametrize("tokens", [7, 16])
+def test_pcie_ar2_bf16_launch_compiles(tokens, monkeypatch):
+    """The optional BF16 cross-socket AR2 builds compile for gfx950."""
+    flyc = pytest.importorskip("flydsl.compiler")
+    from vllm.models.ergo.amd.mono.layer import ABI, LayerBuild, build_layer
+
+    monkeypatch.setenv("FLYDSL_GPU_ARCH", "gfx950")
+    launch = build_layer(
+        LayerBuild(
+            tokens=tokens,
+            tp=8,
+            blocks=128,
+            kv_block_size=64,
+            eps=1e-12,
+            pcie_ar=True,
+            pcie_ar2_bf16=True,
+        )
+    )
     flyc.compile(launch, *[0] * len(ABI), compile_only=True)

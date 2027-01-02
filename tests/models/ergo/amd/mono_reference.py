@@ -352,7 +352,12 @@ def scratch_views(mono, s: int) -> dict:
     from vllm.models.ergo.amd.mono import layout as L
     from vllm.models.ergo.amd.mono.layer import scratch_layout
 
-    lay = scratch_layout(s, mono.tp_size)
+    lay = scratch_layout(
+        s,
+        mono.tp_size,
+        mono.blocks,
+        pcie_ar=getattr(mono, "pcie_ar", False),
+    )
     raw = mono.scratch[s]
 
     def at(name, nbytes):

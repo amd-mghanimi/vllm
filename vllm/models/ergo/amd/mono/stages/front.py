@@ -22,6 +22,7 @@ from flydsl.expr.typing import T
 from vllm.models.ergo.amd.mono import layout as L
 from vllm.models.ergo.amd.mono.base import BLOCKS, WAVES, row_sum
 from vllm.models.ergo.amd.mono.common import copies as CP
+from vllm.models.ergo.amd.mono.common.ops import fresh
 from vllm.models.ergo.amd.mono.ops import (
     CM_DEV,
     bf16_pair,
@@ -73,16 +74,25 @@ def loads(c, task):
     """GEMV task (row groups g, g + 1, K part q): this wave's wqkv rows."""
     g, q = _task(task)
     return [
-        gemv.loads(c["lane"], c["wave"], c["args"]["w_qkv"], (g + i) * ROWS, PART_K,
-                   ldk=H, k0=q * PART_K, packed=c["packed"]["w_qkv"])
+        gemv.loads(
+            c["lane"],
+            c["wave"],
+            c["args"]["w_qkv"],
+            (g + i) * ROWS,
+            PART_K,
+            ldk=H,
+            k0=q * PART_K,
+            packed=c["packed"]["w_qkv"],
+        )
         for i in range(TASK_GROUPS)
-    ]  # fmt: skip
+    ]
 
 
 @traced
 def wait_out(c):
     """Every boundary task's OUTF: `out` is complete."""
-    if c["tid"] < L.NRED:
+    n = L.NRED
+    if c["tid"] < n:
         c["poll"]([(CP.mine(c, "outf"), c["tid"], 1)])
     gpu.barrier()
 
@@ -99,21 +109,36 @@ def _mfmas(lane, wave, x, k0, s, ops):
     for i in range_constexpr(per):
         kk = fx.min(wave + WAVES * i, n - 1) * gemv.KCH + g * 8
         for q in range_constexpr(4):
+            xbs = [
+                fx.Vector(
+                    bo.buffer_load(
+                        r_x,
+                        (
+                            fx.min(tm * L.TILE_M + lane % ROWS, s - 1) * H
+                            + k0
+                            + kk
+                            + 32 * q
+                        )
+                        // 2,
+                        vec_width=4,
+                        dtype=T.i32,
+                        cache_modifier=CM_DEV,
+                    )
+                )
+                for tm in range_constexpr(nt)
+            ]
             for tm in range_constexpr(nt):
-                t = fx.min(tm * L.TILE_M + lane % ROWS, s - 1)
-                xb = fx.Vector(
-                    bo.buffer_load(r_x, (t * H + k0 + kk + 32 * q) // 2, vec_width=4,
-                                   dtype=T.i32, cache_modifier=CM_DEV)
-                )  # fmt: skip
+                xb = xbs[tm]
                 if const_expr(gemv.const_live(per, n)):
                     live = wave + WAVES * i < n
                     xb = fx.Vector.from_elements(
                         [live.select(xb[d], fx.Int32(0)) for d in range(4)], fx.Int32
                     )
+                xbf = xb.bitcast(fx.BFloat16)
                 for j in range_constexpr(len(ops)):
                     accs[tm][j] = mfma_bf16(
                         ops[j][i][q].bitcast(fx.BFloat16),
-                        xb.bitcast(fx.BFloat16),
+                        xbf,
                         accs[tm][j],
                     )
     return accs
@@ -128,20 +153,19 @@ def stage_gemv(c, task, ops):
     g, q = _task(task)
     accs = _mfmas(lane, wave, c["args"]["out"], q * PART_K, s, ops)
     red_stride = WAVES * 64 * 4
-    if const_expr(s <= L.TILE_M):
-        fx.ptr_store(accs[0][0], red + (wave * 64 + lane) * 4)
-        fx.ptr_store(accs[0][1], red + (red_stride + (wave * 64 + lane) * 4))
-        gpu.barrier()
-        half_thr = ROWS * s
-        if tid < 2 * half_thr:
-            j = tid // half_thr
-            rem = tid % half_thr
-            r, ti = rem % ROWS, rem // ROWS
-            row = (g + j) * ROWS + r
-            val = row_sum(red + j * red_stride, r, ti)
-            c["put"](c["fpart"], (ti * qr + row) * PARTS + q, val)
-        gpu.barrier()
-        return
+    fx.ptr_store(accs[0][0], red + (wave * 64 + lane) * 4)
+    fx.ptr_store(accs[0][1], red + (red_stride + (wave * 64 + lane) * 4))
+    gpu.barrier()
+    half_thr = ROWS * s
+    if tid < 2 * half_thr:
+        j = tid // half_thr
+        rem = tid % half_thr
+        r, ti = rem % ROWS, rem // ROWS
+        row = (g + j) * ROWS + r
+        val = row_sum(red + j * red_stride, r, ti)
+        c["put"](c["fpart"], (ti * qr + row) * PARTS + q, val)
+    gpu.barrier()
+    return
     for tm in range_constexpr(len(accs)):
         t_cnt = min(L.TILE_M, s - tm * L.TILE_M)
         for j in range_constexpr(TASK_GROUPS):
@@ -155,17 +179,59 @@ def stage_gemv(c, task, ops):
             gpu.barrier()
 
 
-def head_groups(s: int, tp: int = L.TP) -> int:
+def gemv_start(blocks: int = BLOCKS, no_rearm: bool = False) -> int:
+    """First CTA executing front wqkv GEMV tasks (64 at 256 CUs; 48 at 128 CUs
+    when `no_rearm=True` so 80 CTAs execute 160 tasks = exactly 2 tasks/CTA!)."""
+    if blocks != BLOCKS and no_rearm:
+        return 48
+    return F0
+
+
+def gemv_ctas(blocks: int = BLOCKS, no_rearm: bool = False) -> int:
+    """CTAs executing the front wqkv GEMV tasks (160 at 256 CUs, 80 at 128 CUs
+    when `no_rearm=True`, else 64)."""
+    if blocks == BLOCKS:
+        return GEMV_CTAS
+    return blocks - gemv_start(blocks, no_rearm)
+
+
+def head_start(blocks: int = BLOCKS) -> int:
+    """First CTA of the head tasks (224 at 256 CUs, 0 at 128 CUs)."""
+    return N0 if blocks == BLOCKS else 0
+
+
+def head_groups(
+    s: int, tp: int = L.TP, blocks: int = BLOCKS, no_rearm: bool = False
+) -> int:
     """Token groups the head tasks split a step into: one a token pass (WAVES
-    tokens), as many as leave `REARM_CTAS` CTAs past the heads."""
-    return max(1, min(-(-s // WAVES), (BLOCKS - REARM_CTAS - N0) // heads(tp)))
+    tokens), as many as fit in the head CTA range."""
+    if blocks == BLOCKS:
+        avail = blocks - REARM_CTAS - N0
+    elif no_rearm:
+        avail = gemv_start(blocks, True)
+    else:
+        avail = L.NRED - REARM_CTAS
+    return max(1, min(-(-s // WAVES), avail // heads(tp)))
+
+
+def rearm_bounds(
+    tp: int, hg: int, blocks: int = BLOCKS, no_rearm: bool = False
+) -> tuple[int, int]:
+    """[start, end) CTA range that re-arms INTER / INTERS (`stage_inter_rearm`)."""
+    if no_rearm:
+        return 0, 0
+    if blocks == BLOCKS:
+        return N0 + heads(tp) * hg, blocks
+    return heads(tp) * hg, L.NRED
 
 
 @traced
 def stage_head(c, h, g, ng):
     """Head task h (q heads, then k heads, then v heads) over token group g of
     ng: tokens WAVES (g + ng p) + wave."""
-    s, lane, wave, tp = c["S"], c["lane"], c["wave"], c["tp"]
+    s, wave, tp = c["S"], c["wave"], c["tp"]
+    # the folded launch is short of registers, the 256-CU one is not
+    lane = c["lane"] if c["blocks"] == BLOCKS else fresh(c["lane"])
     a = c["args"]
     qh, kvh, qr = L.qh(tp), L.kvh(tp), qkv_rows(tp)
     is_q = h < qh
@@ -244,7 +310,9 @@ def _kv_insert(c, a, is_k, kv_h, lane, pair, y0, y1, slot, scale):
     # the slot's row base in 64 bits: a cache view can pass 4 GiB, past a
     # buffer store's 32-bit offset; the offset within the row stays 32-bit
     row = fx.Int64(slot_idx) * fx.Int64(2 * D)
-    e = is_k.select(fx.Int32(0), fx.Int32(D)) + 2 * lane
+    e = is_k.select(fx.Int32(0), fx.Int32(D)) + 2 * (
+        lane if c["blocks"] == BLOCKS else fresh(lane)
+    )
     if (kv == 1) & (slot >= 0):
         st(fx.Int64(a["kv_cache"]) + row * 2, e // 2, pair)
     inv = fx.Float32(1.0) / scale

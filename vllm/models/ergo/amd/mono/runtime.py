@@ -15,6 +15,7 @@ the launches for every width compile then, before graph capture."""
 
 from __future__ import annotations
 
+import os
 import weakref
 
 import torch
@@ -30,7 +31,7 @@ logger = init_logger(__name__)
 # a wait's deadline: half of the watchdog's timeout, at most this (`common.guard`)
 MAX_DEADLINE_S = 60.0
 MIN_DEADLINE_S = 5.0
-# the widest step the launch takes (the launch builds up to `layout.MAX_TOKENS`)
+# the widest step the launch takes
 MAX_ROWS = 16
 FRONT_ABI = ("w_qkv", "q_norm_w", "k_norm_w", "cos_sin", "positions", "q_out", "k_out",
              "v_out", "kv_cache", "slot_mapping", "k_scale", "v_scale")  # fmt: skip
@@ -84,6 +85,38 @@ def deadline_s(vllm_config) -> float:
     return min(MAX_DEADLINE_S, vllm_config.watchdog_config.timeout / 2)
 
 
+def _device_blocks() -> int:
+    """Persistent grid size for the current GPU: largest supported block count
+    that fits co-resident (one CTA per CU), defaulting to `BLOCKS` on CPU."""
+    from vllm.platforms import current_platform
+
+    from .base import BLOCKS, SUPPORTED_BLOCKS
+
+    if not torch.cuda.is_available():
+        return BLOCKS
+    cus = current_platform.num_compute_units(torch.accelerator.current_device_index())
+    fit = [b for b in SUPPORTED_BLOCKS if b <= cus]
+    return max(fit) if fit else min(SUPPORTED_BLOCKS)
+
+
+def _use_pcie_ar(tp_size: int, blocks: int) -> bool:
+    """Whether to use the cached-IPC 2-socket PCIe collective (8x MI350P).
+
+    Respects `VLLM_ERGO_MONO_PCIE_AR=0|1`; otherwise queries HIP P2P link type
+    and falls back to `blocks == 128` (MI350P) when `tp_size == 8`."""
+    if tp_size != 8:
+        return False
+    override = os.environ.get("VLLM_ERGO_MONO_PCIE_AR")
+    if override is not None:
+        return override not in ("0", "false", "False", "")
+    from .common.peer import is_pcie_link
+
+    link = is_pcie_link(0, 1)
+    if link is not None:
+        return link
+    return blocks == 128
+
+
 def _device_refusals() -> list[str]:
     """The GPU and FlyDSL: the kernels are CDNA4 (gfx950) code, and the launch
     keeps one CTA resident on every compute unit, so a partitioned GPU (fewer
@@ -95,7 +128,7 @@ def _device_refusals() -> list[str]:
     if get_cdna_version() != 4:
         reasons.append("needs CDNA4 (gfx950)")
     try:
-        from .base import BLOCKS
+        from .base import SUPPORTED_BLOCKS
     except ImportError as err:
         reasons.append(f"needs FlyDSL and AITER's FlyDSL helpers ({err})")
     else:
@@ -103,9 +136,10 @@ def _device_refusals() -> list[str]:
             cus = current_platform.num_compute_units(
                 torch.accelerator.current_device_index()
             )
-            if cus < BLOCKS:
+            if cus < min(SUPPORTED_BLOCKS):
                 reasons.append(
-                    f"needs {BLOCKS} compute units, the GPU has {cus} (partitioned?)"
+                    f"needs at least {min(SUPPORTED_BLOCKS)} compute units, "
+                    f"the GPU has {cus} (partitioned?)"
                 )
     return reasons
 
@@ -391,12 +425,12 @@ class ErgoMono:
         from .common.peer import PeerBuffer
         from .common.precompile import compile_only
         from .layer import (
-            BLOCKS,
             LayerBuild,
             arm_peer_regions,
             arm_scratch,
             build_layer,
             peer_buffer_bytes,
+            peer_payload_bytes,
             scratch_bytes,
             scratch_layout,
         )
@@ -426,26 +460,10 @@ class ErgoMono:
                 + ("; ".join(reasons) or "refused on another rank")
             )
         self.rank = tp.rank_in_group
+        self.blocks = _device_blocks()
         device = model.layers[0].post_attention_norm.weight.device
         self.model = model
         self.dtype = model.dtype
-        self.peer = PeerBuffer(
-            peer_buffer_bytes(self.tp_size),
-            tp.cpu_group,
-            self.rank,
-            self.tp_size,
-            device,
-        )
-        arm_peer_regions(self.peer)
-        torch.accelerator.synchronize()
-        torch.distributed.barrier(group=tp.cpu_group)
-        self.epoch = torch.zeros(
-            guard.GUARD_WORDS + BLOCKS, dtype=torch.int32, device=device
-        )
-        ticks = guard.deadline_ticks(deadline_s(vllm_config))
-        lo = ticks & 0xFFFFFFFF
-        self.epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
-        self.epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
         self.widths = launch_widths(vllm_config, decode_query_len)
         if not self.widths:
             logger.warning(
@@ -462,10 +480,36 @@ class ErgoMono:
             if vllm_config.kernel_config.monokernel_tp_experts
             else set()
         )
+        self.pcie_ar = _use_pcie_ar(self.tp_size, self.blocks) and not bool(tpx)
+        self.pcie_ar2_bf16 = self.pcie_ar and (
+            os.environ.get("VLLM_ERGO_MONO_PCIE_AR2_BF16", "0")
+            not in ("0", "false", "False", "")
+        )
+        self.peer = PeerBuffer(
+            peer_buffer_bytes(self.tp_size, self.blocks, pcie_ar=self.pcie_ar),
+            tp.cpu_group,
+            self.rank,
+            self.tp_size,
+            device,
+            payload_bytes=peer_payload_bytes(pcie_ar=self.pcie_ar),
+        )
+        arm_peer_regions(self.peer, pcie_ar=self.pcie_ar)
+        torch.accelerator.synchronize()
+        torch.distributed.barrier(group=tp.cpu_group)
+        self.epoch = torch.zeros(
+            guard.GUARD_WORDS + self.blocks + (1 if self.pcie_ar else 0),
+            dtype=torch.int32,
+            device=device,
+        )
+        ticks = guard.deadline_ticks(deadline_s(vllm_config))
+        lo = ticks & 0xFFFFFFFF
+        self.epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
+        self.epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
         self.keys = {
             s: LayerBuild(
                 tokens=s,
                 tp=self.tp_size,
+                blocks=self.blocks,
                 kv_block_size=kv_bs,
                 eps=eps,
                 tpx=s in tpx,
@@ -473,19 +517,34 @@ class ErgoMono:
                 shared_down_mxfp8=self.mx[1],
                 wo_packed=self.packed[0],
                 wqkv_packed=self.packed[1],
+                pcie_ar=self.pcie_ar,
+                pcie_ar2_bf16=self.pcie_ar2_bf16,
             )
             for s in self.widths
         }
         self.scratch = {
             s: torch.zeros(
-                scratch_bytes(scratch_layout(s, self.tp_size)),
+                scratch_bytes(
+                    scratch_layout(
+                        s,
+                        self.tp_size,
+                        self.blocks,
+                        pcie_ar=self.pcie_ar,
+                    )
+                ),
                 dtype=torch.uint8,
                 device=device,
             )
             for s in self.widths
         }
         for s, scratch in self.scratch.items():
-            arm_scratch(scratch, s, self.tp_size)
+            arm_scratch(
+                scratch,
+                s,
+                self.tp_size,
+                self.blocks,
+                pcie_ar=self.pcie_ar,
+            )
         n = len(model.layers)
         self.tensors = {
             i: _layer_tensors(
@@ -540,9 +599,12 @@ class ErgoMono:
         for i in self.tensors:
             model.layers[i].mono = self
         logger.info_once(
-            "Ergo monokernel: %d MoE layers, widths %s, packed wo / wqkv %s / %s",
+            "Ergo monokernel: %d MoE layers, widths %s, blocks %d, pcie_ar %s, "
+            "packed wo / wqkv %s / %s",
             len(self.tensors),
             ", ".join(map(str, self.widths)),
+            self.blocks,
+            self.pcie_ar,
             *self.packed,
         )
 

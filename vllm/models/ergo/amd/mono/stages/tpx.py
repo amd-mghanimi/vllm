@@ -44,7 +44,7 @@ from vllm.models.ergo.amd.mono.ops import (
 from vllm.models.ergo.amd.mono.stages import allreduce as AR
 from vllm.models.ergo.amd.mono.stages import experts as X
 from vllm.models.ergo.amd.mono.stages.boundary import e8m0, fp8x2
-from vllm.models.ergo.amd.mono.stages.route import pick_weight
+from vllm.models.ergo.amd.mono.stages.route import kof_load, pick_weight
 
 H, I, E, TOPK = L.HIDDEN, L.INTER, L.EXPERTS, L.TOPK  # noqa: E741
 ROWS, TILE_M = L.ROWS, L.TILE_M
@@ -66,9 +66,13 @@ def ug_groups(tp):
 
 
 def pairs(tp):
-    """Hidden row-group pairs a rank owns (32 at TP8): CTA b takes pair
-    b % pairs, slot group b // pairs (TP slot groups)."""
+    """Hidden row-group pairs a rank owns (32 at TP8)."""
     return hslice(tp) // (2 * ROWS)
+
+
+def rp_ctas(tp, blocks=BLOCKS):
+    """CTAs per slot group on one rank (32 at TP8/256 CUs, 16 at TP8/128 CUs)."""
+    return pairs(tp) // (BLOCKS // blocks)
 
 
 def slots_max(s):
@@ -187,7 +191,7 @@ def ug_task(c, task, ops, half, close):
     pair = fp8x2(v, xshfl(v, 1), code)
     # sign bits clear even for a NaN, so a written word never reads as pending
     word = (pair | (xshfl(pair, 2) << 16)) & 0x7F7F7F7F
-    k = fx.ptr_load(rt["kof"] + (fx.min(u, slots_max(s) - 1) * sp + fx.min(ti, s - 1)))
+    k = kof_load(rt, fx.min(u, slots_max(s) - 1) * sp + fx.min(ti, s - 1))
     tinter, tinters = _treg(c, "tinter"), _treg(c, "tinters")
     if (ti < s) & (k >= 0):
         pick = ti * TOPK + k
@@ -217,19 +221,20 @@ def run_ug(c, nu):
     """The CTA's ug tasks, the next task's weights in flight under this
     one's MFMAs, and under its last task the w2 of its first down slot
     instead (returned for `run_down`)."""
+    blocks = c["blocks"]
     total = nu * ug_groups(c["tp"])
     last = total - 1
     task = c["bid"]
     ops = ug_loads(c, fx.max(fx.min(task, last), 0), task < total)
     X.xq_to_lds(c)
     half = fx.Int32(0)
-    while task + BLOCKS < total:
-        nxt = ug_loads(c, task + BLOCKS)
+    while task + blocks < total:
+        nxt = ug_loads(c, task + blocks)
         ug_task(c, task, ops, half, close=False)
         half = 1 - half
         ops = nxt
-        task = task + BLOCKS
-    sg = c["bid"] // pairs(c["tp"])
+        task = task + blocks
+    sg = c["bid"] // rp_ctas(c["tp"], blocks)
     w0 = down_wloads(c, sg, sg < nu)
     if task < total:
         ug_task(c, task, ops, half, close=True)
@@ -237,19 +242,20 @@ def run_ug(c, nu):
 
 
 # ---------------------------------------------------------------- down
-def _rgs(c):
-    rp = c["bid"] % pairs(c["tp"])
+def _rgs(c, pair=0):
+    pairs_per_slot = BLOCKS // c["blocks"]
+    rp = (c["bid"] % rp_ctas(c["tp"], c["blocks"])) * pairs_per_slot + pair
     return 2 * rp, 2 * rp + 1
 
 
 def down_loads(c, u, live=None):
-    """Slot u's w2 tiles / scale words on this CTA's row groups and its INTER
-    tile (none read unless `live`)."""
+    """Slot u's w2 tiles / scale words on this CTA's first row-group pair and
+    its INTER tile (none read unless `live`)."""
     return (*down_wloads(c, u, live), X._load_inter_tile(c, u, 0, live))
 
 
-def down_wloads(c, u, live=None):
-    """`down_loads`' w2 part (it waits on nothing)."""
+def down_wloads(c, u, live=None, pair=0):
+    """`down_loads`' w2 part for row-group pair `pair` (it waits on nothing)."""
     s, lane, wave, a, rt, tp = (
         c["S"],
         c["lane"],
@@ -263,7 +269,7 @@ def down_wloads(c, u, live=None):
     r_w = rsrc(a["w2"] + fx.Int64(e) * nw, nw)
     r_s = rsrc(a["w2s"], E * hslice(tp) * (I // 32))
     st0 = wave * X.DN_STEPS
-    rgs = _rgs(c)
+    rgs = _rgs(c, pair)
 
     def m(o):  # masked: out of bounds unless `live`
         return o if live is None else live.select(o, fx.Int32(0x1FFFFFFF))
@@ -286,36 +292,61 @@ def down_wloads(c, u, live=None):
 
 @traced
 def _down_slots(c, nu, w0):
-    """`run_down`'s slots: the first slot's w2 from `w0`, each next slot's
+    """`run_down`'s slots: the first slot's w2 from `w0`, each next pair/slot's
     operands in flight under this one's MFMAs, nothing past the last."""
-    tp = c["tp"]
-    sg = c["bid"] // pairs(tp)
-    rgs = _rgs(c)
+    tp, blocks = c["tp"], c["blocks"]
+    pairs_per_slot = BLOCKS // blocks
+    sg = c["bid"] // rp_ctas(tp, blocks)
+    rgs0 = _rgs(c, 0)
     live = sg < nu
     ops = (*w0, X._load_inter_tile(c, sg, 0, live))
     u = sg
     j = fx.Int32(0)
+    if const_expr(pairs_per_slot == 1):
+        while u + tp < nu:
+            # slot u's INTER checked before the next slot's loads issue, so a
+            # re-poll queues behind nothing newer than slot u's loads
+            ops = X.inter_ready(c, u, ops)
+            nxt = down_loads(c, u + tp)
+            X.down_slot(c, u, ops, rgs=rgs0, j=j)
+            ops = nxt
+            u = u + tp
+            j = j + 1
+        if sg < nu:
+            ops = X.inter_ready(c, u, ops)
+            X.down_slot(c, u, ops, rgs=rgs0, j=j)
+        return
+    rgs1 = _rgs(c, 1)
     while u + tp < nu:
-        # slot u's INTER checked before the next slot's loads issue, so a
-        # re-poll queues behind nothing newer than slot u's loads
         ops = X.inter_ready(c, u, ops)
+        w1 = down_wloads(c, u, pair=1)
+        X.down_slot(c, u, ops, rgs=rgs0, j=j, pair=0, pairs_per_slot=2)
         nxt = down_loads(c, u + tp)
-        X.down_slot(c, u, ops, rgs=rgs, j=j)
+        X.down_slot(c, u, (*w1, ops[-1]), rgs=rgs1, j=j, pair=1, pairs_per_slot=2)
         ops = nxt
         u = u + tp
         j = j + 1
     if sg < nu:
         ops = X.inter_ready(c, u, ops)
-        X.down_slot(c, u, ops, rgs=rgs, j=j)
+        w1 = down_wloads(c, u, pair=1)
+        X.down_slot(c, u, ops, rgs=rgs0, j=j, pair=0, pairs_per_slot=2)
+        X.down_slot(c, u, (*w1, ops[-1]), rgs=rgs1, j=j, pair=1, pairs_per_slot=2)
 
 
 @traced
 def run_down(c, nu, w0, fin):
-    """This CTA's slots u = sg, sg + TP, ... (sg = its slot group) on its two
-    row groups; each pick's partial sum of squares -> every rank's SSQE at
-    (rank, row pair). Returns `fin()`'s loads, issued last."""
-    s, tid, rt, sp, tp = c["S"], c["tid"], c["rt"], c["s_pad"], c["tp"]
-    np_ = pairs(tp)
+    """This CTA's slots u = sg, sg + TP, ... (sg = its slot group) on its row
+    groups; each pick's partial sum of squares -> every rank's SSQE at
+    (rank, row-group slice). Returns `fin()`'s loads, issued last."""
+    s, tid, rt, sp, tp, blocks = (
+        c["S"],
+        c["tid"],
+        c["rt"],
+        c["s_pad"],
+        c["tp"],
+        c["blocks"],
+    )
+    np_ = rp_ctas(tp, blocks)
     sg = c["bid"] // np_
     _down_slots(c, nu, w0)
     gpu.barrier()
@@ -327,31 +358,38 @@ def run_down(c, nu, w0, fin):
         jl, tt = jj // sp, jj % sp
         u = sg + tp * jl
         if (jj < n) & (u < nu) & (tt < s):
-            k = fx.ptr_load(rt["kof"] + (u * sp + tt))
+            k = kof_load(rt, u * sp + tt)
             if k >= 0:
                 v = fx.ptr_load(c["ssq_lds"] + (jl * sp + tt))
                 for p in range_constexpr(tp):
-                    c["put"](tssqe[p], (tt * TOPK + k) * BLOCKS + part, v)
+                    c["put"](tssqe[p], (tt * TOPK + k) * blocks + part, v)
     return fin()
 
 
 @traced
 def stage_enorm(c):
-    """Pick p < S TOPK on CTA BLOCKS - 1 - p (one of the last slot groups,
-    which finish down first): its 256 partials -> its rstd -> RSTD p."""
-    s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
-    p = BLOCKS - 1 - c["bid"]
+    """Pick p < S TOPK on CTA blocks - 1 - p (one of the last slot groups,
+    which finish down first): its `blocks` partials -> its rstd -> RSTD p."""
+    s, tid, lane, wave, red, blocks = (
+        c["S"],
+        c["tid"],
+        c["lane"],
+        c["wave"],
+        c["red"],
+        c["blocks"],
+    )
+    p = blocks - 1 - c["bid"]
     if p < s * TOPK:
         v = fx.Float32(0.0)
-        if tid < BLOCKS:
-            v = c["poll"]([(c["ssqe"], p * BLOCKS + tid, 1)])[0][0].bitcast(fx.Float32)
+        if tid < blocks:
+            v = c["poll"]([(c["ssqe"], p * blocks + tid, 1)])[0][0].bitcast(fx.Float32)
         v = wave_sum(v)
         if lane == 0:
             fx.ptr_store(v, red + wave)
         gpu.barrier()
         if tid == 0:
             tot = fx.ptr_load(red + 0)
-            for w in range_constexpr(1, BLOCKS // 64):
+            for w in range_constexpr(1, blocks // 64):
                 tot = tot + fx.ptr_load(red + w)
             c["put"](
                 c["rstd"], p, hw_rsq(tot * fx.Float32(1.0 / H) + fx.Float32(c["eps"]))
@@ -363,21 +401,24 @@ def stage_enorm(c):
 def stage_combine(c):
     """The CTA's rows of its slot group's picks -> AR3 partial (src = the
     slot group)."""
-    s, tid, bid, rt, sp, tp = (
+    s, tid, bid, rt, sp, tp, blocks = (
         c["S"],
         c["tid"],
         c["bid"],
         c["rt"],
         c["s_pad"],
         c["tp"],
+        c["blocks"],
     )
     a = c["args"]
-    np_ = pairs(tp)
+    pairs_per_slot = BLOCKS // blocks
+    down_per = 2 * pairs_per_slot
+    np_ = rp_ctas(tp, blocks)
     sg = bid // np_
-    rp0 = bid % np_
+    rp0 = (bid % np_) * pairs_per_slot
     half_thr = (ROWS // 2) * s
-    act = tid < 2 * half_thr
-    tc = fx.min(tid, 2 * half_thr - 1)
+    act = tid < down_per * half_thr
+    tc = fx.min(tid, down_per * half_thr - 1)
     part = tc // half_thr
     rem = tc % half_thr
     t, rp = rem // (ROWS // 2), rem % (ROWS // 2)
@@ -417,7 +458,7 @@ def stage_combine(c):
                 r = fx.ptr_load(c["rstd_lds"] + (t * TOPK + k))
                 wt = pick_weight(c, t, k)
                 yw = fx.ptr_load(
-                    c["y_lds"] + (((jl * 2 + part) * (ROWS // 2) + rp) * sp + t)
+                    c["y_lds"] + (((jl * down_per + part) * (ROWS // 2) + rp) * sp + t)
                 )
                 ys = bf2_f32(yw)
                 for d in range_constexpr(2):
