@@ -8,17 +8,23 @@ rank's picked experts. Every rank computes the same logits from the same x,
 so every rank routes alike."""
 
 import flydsl.expr as fx
+from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import T
 
 from vllm.models.ergo.amd.mono import layout as L
 from vllm.models.ergo.amd.mono.base import THREADS, WAVES, block_excl_scan, row_sum
+from vllm.models.ergo.amd.mono.common.ops import popcount, wait_vmem
 from vllm.models.ergo.amd.mono.ops import (
+    CM_DEV,
     ballot,
     butterfly,
     ld,
+    lds_barrier,
     readlane,
+    rsrc,
+    sched_barrier,
     sigmoid,
     traced,
     uniform,
@@ -83,6 +89,88 @@ def stage_router(c, task, ops):
                     v = v + got[qq][0].bitcast(fx.Float32)
                 c["put"](c["rlog"], t * E + i * ROWS + r, v)
         gpu.barrier()
+
+
+@traced
+def stage_router_split128(c, ops, s0):
+    """128-CTA token-split router for `split_b`: CTAs 0..63 compute `[0, s0)` and
+    CTAs 64..127 compute `[s0, s)` in parallel (2x faster router -> cuts rtU_c0
+    and c64 start latency in half!)."""
+    s, tid, bid, lane, wave, red = (
+        c["S"],
+        c["tid"],
+        c["bid"],
+        c["lane"],
+        c["wave"],
+        c["red"],
+    )
+    is_hi = bid >= L.NRED
+    task = bid % L.NRED
+    i, q = task // R_PARTS, task % R_PARTS
+    t_start = is_hi.select(fx.Int32(s0), fx.Int32(0))
+    t_end = is_hi.select(fx.Int32(s), fx.Int32(s0))
+    max_n = max(s0, s - s0)
+    xrow = R_K + gemv.LDS_PAD
+    xl = c["xq_lds"]
+    t_chunk = 32
+    sched_barrier()
+    for t_off in range_constexpr(0, max_n, t_chunk):
+        c_cnt = min(t_chunk, max_n - t_off)
+        gemv.rows_to_lds(
+            tid,
+            c["xbuf"],
+            R_K,
+            c_cnt,
+            xl,
+            xrow,
+            cm=CM_DEV,
+            ldk=H,
+            k0=q * R_K,
+            t0=t_start + t_off,
+            nbytes=s * H * 2,
+            batch=4,
+            lds_only=True,
+            max_t=s,
+        )
+        for sub_t in range_constexpr((c_cnt + L.TILE_M - 1) // L.TILE_M):
+            t_cnt = min(L.TILE_M, c_cnt - sub_t * L.TILE_M)
+            acc = gemv.mfmas(
+                lane,
+                wave,
+                xl + (sub_t * L.TILE_M * xrow) // 2,
+                xrow,
+                R_K,
+                t_cnt,
+                ops,
+            )
+            fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
+            lds_barrier()
+            if q > 0:  # noqa: SIM102
+                if tid < ROWS * t_cnt:
+                    r, ti = tid % ROWS, tid // ROWS
+                    t = t_start + t_off + sub_t * L.TILE_M + ti
+                    if t < t_end:
+                        c["put"](
+                            c["rpart"],
+                            ((i * R_PARTS + q) * s + t) * ROWS + r,
+                            row_sum(red, r, ti),
+                        )
+            if q == 0:  # noqa: SIM102
+                if tid < ROWS * t_cnt:
+                    r, ti = tid % ROWS, tid // ROWS
+                    t = t_start + t_off + sub_t * L.TILE_M + ti
+                    if t < t_end:
+                        got = c["poll"](
+                            [
+                                (c["rpart"], ((i * R_PARTS + qq) * s + t) * ROWS + r, 1)
+                                for qq in range(1, R_PARTS)
+                            ]
+                        )
+                        v = row_sum(red, r, ti)
+                        for qq in range_constexpr(R_PARTS - 1):
+                            v = v + got[qq][0].bitcast(fx.Float32)
+                        c["put"](c["rlog"], t * E + i * ROWS + r, v)
+            lds_barrier()
 
 
 def _cttz64(v):
@@ -194,6 +282,75 @@ def local_route(c):
     gpu.barrier()
 
 
+@traced
+def local_route_parallel(c):
+    """CTA-parallel routing for S > 16 (`y_pick`): CTAs `0 .. np_-1` each route
+    1 pass (8 tokens = 1 token/wave) from `rlog` -> `route_g` (7 KiB at S=112),
+    signal `route_rdy[bid]`, and ALL CTAs load `route_g` -> LDS `rt["route"]`
+    in a single coalesced `dwordx4` load (128x less `rlog` MALL traffic!)."""
+    s, tid, bid, lane, wave, rt = (
+        c["S"],
+        c["tid"],
+        c["bid"],
+        c["lane"],
+        c["wave"],
+        c["rt"],
+    )
+    per = E // 64
+    np_ = -(-s // WAVES)
+    r_rg = rsrc(c["route_g"], s * 2 * TOPK * 4)
+    if bid < np_:
+        bias = [
+            ld(c["args"]["router_bias"], lane + 64 * i, fx.Float32) for i in range(per)
+        ]
+        tt = bid * WAVES + wave
+        t = fx.min(tt, s - 1)
+        got = c["poll"]([(c["rlog"], t * E + lane + 64 * i, 1) for i in range(per)])
+        cands = []
+        for i in range_constexpr(per):
+            g = sigmoid(got[i][0].bitcast(fx.Float32))
+            sc = g + bias[i]
+            sc = (sc == sc).select(sc, fx.Float32(NEG))
+            cands.append((sc, fx.Int32(lane + 64 * i), g))
+        cs = _sorted4(cands)
+        mine_e = fx.Int32(0)
+        mine_w = fx.Float32(0.0)
+        total = fx.Float32(0.0)
+        for j in range_constexpr(TOPK):
+            e, g, cs = _top8_round(lane, cs)
+            total = total + g
+            sel = lane == j
+            mine_e = sel.select(e, mine_e)
+            mine_w = sel.select(g, mine_w)
+        w = mine_w / total * fx.Float32(L.ROUTED_SCALE)
+        if (lane < TOPK) & (tt < s):
+            bo.buffer_store(mine_e, r_rg, tt * 2 * TOPK + lane, cache_modifier=CM_DEV)
+            bo.buffer_store(
+                w.bitcast(fx.Int32),
+                r_rg,
+                tt * 2 * TOPK + TOPK + lane,
+                cache_modifier=CM_DEV,
+            )
+        wait_vmem()
+        gpu.barrier()
+        if tid == 0:
+            c["put"](c["route_rdy"], bid, 1)
+    if tid < np_:
+        c["poll"]([(c["route_rdy"], tid, 1)])
+    gpu.barrier()
+    n4 = s * (2 * TOPK) // 4
+    for i in range_constexpr((n4 + THREADS - 1) // THREADS):
+        e = tid + THREADS * i
+        if e < n4:
+            v = fx.Vector(
+                bo.buffer_load(
+                    r_rg, e * 4, vec_width=4, dtype=T.i32, cache_modifier=CM_DEV
+                )
+            )
+            fx.ptr_store(v, rt["route"] + e * 4)
+    gpu.barrier()
+
+
 def kof_load(rt, idx):
     """`kof[idx]` as Int32 (-1 or 0..TOPK-1); int8 in LDS on 128 CUs."""
     if not rt["kof8"]:
@@ -266,3 +423,146 @@ def load_union(c, tpx=False):
 def pick_weight(c, t, k):
     """Route (t, k)'s weight from the LDS route."""
     return fx.ptr_load(c["rt"]["route"] + (t * 2 * TOPK + TOPK + k)).bitcast(fx.Float32)
+
+
+def sched_max_ut(s: int, local: int = L.LOCAL, m_tile: int = 64) -> int:
+    """Upper bound (4-aligned) on compacted `m_tile`-token expert tiles."""
+    raw = local + (s * TOPK) // m_tile + 1
+    return ((raw + 3) // 4) * 4
+
+
+def sched_offsets(s: int, local: int = L.LOCAL, m_tile: int = 64) -> dict:
+    """Word (i32) offsets inside global `sched_g` for Split-Mono `HA -> HM`."""
+    mut = sched_max_ut(s, local, m_tile)
+    off_expert = 4
+    off_u_off = off_expert + local
+    off_ut_u = ((off_u_off + local + 1 + 3) // 4) * 4
+    off_ut_base = off_ut_u + mut
+    off_ut_cnt = off_ut_base + mut
+    off_u_pick = off_ut_cnt + mut
+    total_words = ((off_u_pick + s * TOPK + 3) // 4) * 4
+    return {
+        "max_ut": mut,
+        "expert": off_expert,
+        "u_off": off_u_off,
+        "ut_u": off_ut_u,
+        "ut_base": off_ut_base,
+        "ut_cnt": off_ut_cnt,
+        "u_pick": off_u_pick,
+        "total_words": total_words,
+    }
+
+
+@traced
+def build_expert_schedule_global(c, m_tile: int = 64):
+    """Unlimited-S `ExpertSchedule` (LDS `atomic_or` + `ctpop`, supports S > 128
+    up to S=224+) built on CTA 0 in `HA` and written to `c["sched_g"]` (`CM_DEV`)
+    for `HM` to broadcast in < 1 us. Also zeroes `ug_ctr` and `ready_g`."""
+    s, tid, lane, wave, rt, local = (
+        c["S"],
+        c["tid"],
+        c["lane"],
+        c["wave"],
+        c["rt"],
+        c["local"],
+    )
+    so = sched_offsets(s, local, m_tile)
+    mut = so["max_ut"]
+    mask_words = (s + 31) // 32
+    n_mask = local * mask_words
+    for r in range_constexpr((n_mask + THREADS - 1) // THREADS):
+        idx = tid + THREADS * r
+        if idx < n_mask:
+            fx.ptr_store(fx.Int32(0), rt["mask"] + idx)
+    # Zero `ug_ctr` (32 i32s) and `ready_g` (`mut` cache-line slots = `mut * 64` i32s)
+    if tid < 32:
+        bo.buffer_store(fx.Int32(0), rsrc(c["ug_ctr"]), tid, cache_modifier=CM_DEV)
+    r_rdy = rsrc(c["ready_g"])
+    for r in range_constexpr((mut + THREADS - 1) // THREADS):
+        idx = tid + THREADS * r
+        if idx < mut:
+            bo.buffer_store(fx.Int32(0), r_rdy, idx * 64, cache_modifier=CM_DEV)
+    lds_barrier()
+
+    off = c["rank"] * local
+    npk = s * TOPK
+    for r in range_constexpr((npk + THREADS - 1) // THREADS):
+        j = tid + THREADS * r
+        if j < npk:
+            t, k = j // TOPK, j % TOPK
+            le = fx.ptr_load(rt["route"] + (t * 2 * TOPK + k)) - off
+            if (le >= 0) & (le < local):
+                fx.llvm.atomic_or(
+                    rt["mask"] + (le * mask_words + t // 32),
+                    fx.Int32(1) << (t % 32),
+                    syncscope="workgroup",
+                )
+    lds_barrier()
+
+    c_le = fx.Int32(0)
+    if tid < local:
+        for w in range_constexpr(mask_words):
+            c_le = c_le + popcount(fx.ptr_load(rt["mask"] + (tid * mask_words + w)))
+    act = (c_le > 0).select(fx.Int32(1), fx.Int32(0))
+    u_slot, nu = block_excl_scan(act, lane, wave, rt["scan"])
+    p_off, tot_picks = block_excl_scan(c_le, lane, wave, rt["scan"])
+    n_t_le = (c_le + fx.Int32(m_tile - 1)) // fx.Int32(m_tile)
+    n_hot_le = (c_le > fx.Int32(L.TILE_M)).select(n_t_le, fx.Int32(0))
+    n_cold_le = n_t_le - n_hot_le
+    hot_off, n_hot_tot = block_excl_scan(n_hot_le, lane, wave, rt["scan"])
+    cold_off, n_cold_tot = block_excl_scan(n_cold_le, lane, wave, rt["scan"])
+    n_ut = n_hot_tot + n_cold_tot
+    lds_barrier()
+
+    r_sg = rsrc(c["sched_g"], so["total_words"] * 4)
+    if (tid < local) & (act == 1):
+        fx.ptr_store(p_off, rt["flag"] + tid)
+        bo.buffer_store(
+            fx.Int32(tid), r_sg, so["expert"] + u_slot, cache_modifier=CM_DEV
+        )
+        bo.buffer_store(p_off, r_sg, so["u_off"] + u_slot, cache_modifier=CM_DEV)
+        base_ut = (c_le > fx.Int32(L.TILE_M)).select(hot_off, n_hot_tot + cold_off)
+        lt = fx.Int32(0)
+        while lt < n_t_le:
+            rem = fx.min(fx.Int32(m_tile), c_le - lt * m_tile)
+            dst_ut = base_ut + lt
+            bo.buffer_store(u_slot, r_sg, so["ut_u"] + dst_ut, cache_modifier=CM_DEV)
+            bo.buffer_store(
+                p_off + lt * m_tile, r_sg, so["ut_base"] + dst_ut, cache_modifier=CM_DEV
+            )
+            bo.buffer_store(rem, r_sg, so["ut_cnt"] + dst_ut, cache_modifier=CM_DEV)
+            lt = lt + 1
+    if tid == 0:
+        bo.buffer_store(nu, r_sg, 0, cache_modifier=CM_DEV)
+        bo.buffer_store(n_ut, r_sg, 1, cache_modifier=CM_DEV)
+        bo.buffer_store(tot_picks, r_sg, 2, cache_modifier=CM_DEV)
+        bo.buffer_store(n_hot_tot, r_sg, 3, cache_modifier=CM_DEV)
+        bo.buffer_store(tot_picks, r_sg, so["u_off"] + nu, cache_modifier=CM_DEV)
+        if n_ut == 0:
+            bo.buffer_store(fx.Int32(0), r_sg, so["expert"], cache_modifier=CM_DEV)
+            bo.buffer_store(fx.Int32(0), r_sg, so["ut_u"], cache_modifier=CM_DEV)
+            bo.buffer_store(fx.Int32(0), r_sg, so["ut_base"], cache_modifier=CM_DEV)
+            bo.buffer_store(fx.Int32(0), r_sg, so["ut_cnt"], cache_modifier=CM_DEV)
+    lds_barrier()
+
+    for r in range_constexpr((npk + THREADS - 1) // THREADS):
+        j = tid + THREADS * r
+        if j < npk:
+            t, k = j // TOPK, j % TOPK
+            le = fx.ptr_load(rt["route"] + (t * 2 * TOPK + k)) - off
+            if (le >= 0) & (le < local):
+                tw = t // 32
+                tb = t % 32
+                low_m = (fx.Int32(1) << tb) - fx.Int32(1)
+                pos = fx.Int32(0)
+                for w in range_constexpr(mask_words):
+                    mw = fx.ptr_load(rt["mask"] + (le * mask_words + w))
+                    bits = (tw > w).select(
+                        mw, (tw == w).select(mw & low_m, fx.Int32(0))
+                    )
+                    pos = pos + popcount(bits)
+                dst = fx.ptr_load(rt["flag"] + le) + pos
+                bo.buffer_store(
+                    fx.Int32(j), r_sg, so["u_pick"] + dst, cache_modifier=CM_DEV
+                )
+    lds_barrier()

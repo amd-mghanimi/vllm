@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """`ergo_layer`: an Ergo MoE decoder layer from its attention core to the next
 projection's input, one persistent launch a layer and rank (`BLOCKS` x
-`THREADS`, every CTA resident), S <= `layout.TILE_M` rows:
+`THREADS`, every CTA resident), S <= `SINGLE_MAX_TOKENS` rows:
 
     oproj   (all CTAs, 512 x 16 rows): wo, bf16 partial -> every rank's AR1
     attn    (CTAs 0 .. 63): AR1, post_attention_norm, the residual mix, ffn_norm
@@ -68,6 +68,9 @@ from vllm.models.ergo.amd.mono.stages import tpx as TX
 
 SOURCES = kernel_sources(__name__)
 H, S_MAX = L.HIDDEN, L.MAX_TOKENS
+# Upstream xGMI peer buffer width (2 * TILE_M = 32): preserves MI355X/MI350X
+# uncached PeerBuffer HBM (~54 MiB/GPU) when S_MAX grows for 128-CU PCIe AR.
+XGMI_S_MAX = 2 * L.TILE_M
 NRED = L.NRED
 TAG_SLOTS = 256
 FLAGS_OFF = 0  # the guard's peer flags, the peer buffer's first bytes
@@ -97,6 +100,25 @@ class LayerBuild(msgspec.Struct, frozen=True):
     pcie_ar: bool = False
     # Cross-socket AR2 wire precision: False = exact FP32 (32B/8), True = BF16 (16B/8)
     pcie_ar2_bf16: bool = False
+    # Split-Mono (`HA + HM + HB`, 4-wave 512-reg AGPR HM, supports S up to 224)
+    split_mono: bool = False
+
+
+def use_fused_ar2(key: LayerBuild) -> bool:
+    """Whether AR2 stops after its reduce-scatter and AR3 folds the shared output
+    in before its all-gather.
+
+    Restricted strictly to 128-CU TP8 PCIe AR at `tokens > TILE_M` with
+    `tokens % 4 == 0`, leaving 256-CU xGMI and `tokens <= 16` untouched.
+    """
+    return bool(
+        key.pcie_ar
+        and key.tp == 8
+        and key.blocks == 128
+        and not key.tpx
+        and key.tokens > L.TILE_M
+        and (key.tokens % 4 == 0)
+    )
 
 
 ABI = (
@@ -159,13 +181,13 @@ def scratch_layout(
     tp: int = L.TP,
     blocks: int = BLOCKS,
     pcie_ar: bool = False,
+    split_mono: bool = False,
 ) -> dict:
     """The mailbox regions (tagged pairs), then the plain buffers, 16 B
     aligned: RES1 (fp32 [S, H]), XBUF (bf16 [S, H]), XQ (e4m3 [S, H]), XQS
     (e8m0 [S, H / 32]), HS (bf16 [S, SI]), INTER (e4m3 [S TOPK, I]) and
     INTERS (an e8m0 a word, [S TOPK, I / 32])."""
     picks = s * L.TOPK
-    si = L.si(tp)
     up_groups = SH.up_groups(tp)
     qr = F.qkv_rows(tp)
     mb_items = [
@@ -182,19 +204,37 @@ def scratch_layout(
         mb_items += [
             ("ar1_rdy", blocks),
             ("ar1_done", AR_PCIE.MAX_AR_CTAS),
-            ("ar2_rdy", NRED),
+            ("ar2_rdy", blocks if split_mono else NRED),
             ("ar2_done", AR_PCIE.MAX_AR_CTAS),
             ("ar23_rdy", blocks),
             ("ar23_done", AR_PCIE.MAX_AR_CTAS),
             ("ug_done", blocks),
         ]
+    if split_mono:
+        rdy_slots = max(16, -(-s // WAVES))
+        mb_items += [(name, rdy_slots) for name in SPLIT_MAILBOXES]
     lay = pair_layout(mb_items)
+    for name, nbytes in _buffer_items(s, tp, pcie_ar, split_mono):
+        if not (split_mono and name in SPLIT_SHARED):
+            lay |= pair_layout([(name, nbytes // 8)], 16, scratch_bytes(lay))
+    # the ready flags, `common.copies` copies each
+    b_flags = blocks if (pcie_ar and blocks == 128 and s > L.TILE_M) else NRED
+    hs_flags = blocks if split_mono else up_groups
+    for name, pairs in (("xqf", b_flags), ("hsf", hs_flags), ("outf", b_flags)):
+        nbytes = CP.COPIES * CP.stride(pairs * 8)
+        lay |= pair_layout([(name, nbytes // 8)], 256, scratch_bytes(lay))
+    return lay
+
+
+def _buffer_items(s: int, tp: int, pcie_ar: bool, split_mono: bool) -> list:
+    """(name, bytes) of a width's plain buffers."""
+    picks = s * L.TOPK
     buf_items = [
         ("res1", s * H * 4),
         ("xbuf", s * H * 2),
         ("xq", s * H),
         ("xqs", s * H // 32),
-        ("hs", s * si * 2),
+        ("hs", s * L.si(tp) * 2),
         ("inter", picks * L.INTER),
         ("inters", picks * E.INTERS_WORDS * 4),
     ]
@@ -206,16 +246,25 @@ def scratch_layout(
             ("ar23_out", 2 * s * H * 2),
             ("ug_ctr", 32 * 4),
             ("ar_xcd_ctr", AR_PCIE.XCD_CTR_WORDS * 4),
+            ("ar2_ssq_w", S_MAX * 4 * 4),
         ]
-    for name, nbytes in buf_items:
-        lay |= pair_layout([(name, nbytes // 8)], 16, scratch_bytes(lay))
-    # the ready flags, `common.copies` copies each
-    b_flags = NRED
-    hs_flags = up_groups
-    for name, pairs in (("xqf", b_flags), ("hsf", hs_flags), ("outf", b_flags)):
-        nbytes = CP.COPIES * CP.stride(pairs * 8)
-        lay |= pair_layout([(name, nbytes // 8)], 256, scratch_bytes(lay))
-    return lay
+    if split_mono:
+        so = R.sched_offsets(s, L.local(tp), 64)
+        buf_items += [
+            ("route_g", s * 2 * L.TOPK * 4),
+            ("bstat_g", s * 4 * 4),
+            ("sched_g", so["total_words"] * 4),
+            ("ready_g", so["max_ut"] * 64 * 4),
+            ("y_scr", s * L.TOPK * (H // 2) * 4),
+            ("ar_claim", AR_PCIE.CLAIM_WORDS * 4),
+        ]
+    return buf_items
+
+
+def shared_layout(s: int, tp: int = L.TP) -> dict:
+    """The buffers of Split-Mono that all its widths share (`SPLIT_SHARED`)."""
+    items = dict(_buffer_items(s, tp, pcie_ar=True, split_mono=True))
+    return pair_layout([(name, items[name] // 8) for name in SPLIT_SHARED], 16)
 
 
 MAILBOXES = (
@@ -240,7 +289,13 @@ PCIE_BUFFERS = (
     "ar23_out",
     "ug_ctr",
     "ar_xcd_ctr",
+    "ar2_ssq_w",
 )
+SPLIT_MAILBOXES = ("route_rdy", "bstat1_rdy", "bstat2_rdy")
+SPLIT_BUFFERS = ("route_g", "bstat_g", "sched_g", "ready_g", "y_scr", "ar_claim")
+# Split-Mono's large buffers. A launch writes them before it reads them, behind
+# tags and counters of its own width, and one width runs at a time.
+SPLIT_SHARED = BUFFERS + ("ar1_in", "ar1_out", "ar23_in", "ar23_out", "y_scr")
 
 
 def scratch_bytes(layout: dict) -> int:
@@ -253,13 +308,13 @@ TPX_REGIONS = ("tssqe", "tinter", "tinters")
 
 
 def peer_layout(tp: int = L.TP, blocks: int = BLOCKS):
-    """One parity's peer regions at `S_MAX` rows: every
+    """One parity's peer regions at the widest xGMI width (`XGMI_S_MAX`): every
     rank's wo, shared and routed partials, `[src rank][token][hidden]` bf16
     pairs; the column owners' row sums (`B.push_stats`, tagged pairs); then
     TPX's."""
-    ar = tp * S_MAX * H // 2
-    st = NRED * S_MAX * B.STAT_SLOTS
-    picks = S_MAX * L.TOPK
+    ar = tp * XGMI_S_MAX * H // 2
+    st = NRED * XGMI_S_MAX * B.STAT_SLOTS
+    picks = XGMI_S_MAX * L.TOPK
     return pair_layout(
         [("ar1", ar), ("ar2", ar), ("ar3", ar), ("st1", st), ("st2", st)]
         + [
@@ -299,7 +354,8 @@ def arm_scratch(
     pcie_ar: bool = False,
 ) -> None:
     """A width's scratch INTER / INTERS := the sentinel (`E.inter_ready`), once
-    at allocation; every launch re-arms them at its end."""
+    at allocation; every launch re-arms them at its end. Split-Mono has no
+    sentinel: a counter tells when a block of INTER is ready."""
     lay = scratch_layout(s, tp, blocks, pcie_ar=pcie_ar)
     for name in ("inter", "inters"):
         off, n = lay[name]
@@ -341,12 +397,20 @@ _BUILT: dict = {}
 
 
 def build_layer(key: LayerBuild):
+    if key.split_mono:
+        from vllm.models.ergo.amd.mono.split import build_split_layer
+
+        return build_split_layer(key)
     if key in _BUILT:
         return _BUILT[key]
     s, tp, blocks, pcie_ar = key.tokens, key.tp, key.blocks, key.pcie_ar
     L.need(tp in L.SUPPORTED_TPS, f"tp {tp} not in {L.SUPPORTED_TPS}")
     L.need(blocks in SUPPORTED_BLOCKS, f"blocks {blocks} not in {SUPPORTED_BLOCKS}")
-    L.need(1 <= s <= L.TILE_M, f"{s} rows: the launch takes 1 .. {L.TILE_M}")
+    L.need(
+        1 <= s <= L.SINGLE_MAX_TOKENS,
+        f"{s} rows: single-kernel launch takes 1 .. {L.SINGLE_MAX_TOKENS} "
+        "(wider steps: split_mono)",
+    )
     if pcie_ar:
         L.need(tp == 8 and not key.tpx, "pcie_ar requires TP8 without TPX")
     core_k, local, si = L.core(tp), L.local(tp), L.si(tp)
@@ -898,13 +962,32 @@ def build_layer(key: LayerBuild):
 
 def run_layer(
     key: LayerBuild, tensors: dict, *, scratch, peers, rank, epoch, layer,
-    front=False, rope=False, kv=0,
+    front=False, rope=False, kv=0, shared=None,
 ):  # fmt: skip
-    """One launch: `tensors` maps every tensor name of `ABI` to its tensor
+    """One launch (or 3 CUDA-graphed launches `HA -> HM -> HB` when `key.split_mono`):
+    `tensors` maps every tensor name of `ABI` to its tensor
     (vLLM's weights in place). `front`: also the next layer's q, k, v (its
     `w_qkv` ... `v_out`; without it they are any tensors), `rope` on a
     sliding-window next layer; `kv` 1 (bf16) / 2 (fp8): also k, v into the
-    next layer's `kv_cache` at `slot_mapping` (0: the attention does it)."""
+    next layer's `kv_cache` at `slot_mapping` (0: the attention does it).
+    `shared`: Split-Mono's `shared_layout` buffer."""
+    if key.split_mono:
+        from vllm.models.ergo.amd.mono.split import run_split_layer
+
+        run_split_layer(
+            key,
+            tensors,
+            scratch=scratch,
+            shared=shared,
+            peers=peers,
+            rank=rank,
+            epoch=epoch,
+            layer=layer,
+            front=front,
+            rope=rope,
+            kv=kv,
+        )
+        return
     vals = {n: t.data_ptr() for n, t in tensors.items()}
     vals |= {
         "scratch": scratch.data_ptr(),

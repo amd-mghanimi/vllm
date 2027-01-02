@@ -48,9 +48,10 @@ def _step(tp: int, rank: int, device, tpx: bool) -> None:
     ]
     saved = [t.data.clone() for t in norm_scales]
     vc.kernel_config.monokernel_tp_experts = tpx
+    rows = ROWS if tpx else ROWS + M.wide_rows(tp)
     with set_current_vllm_config(vc):
-        mono = M.make_mono(vc, model, ROWS)
-    assert [k.tpx for k in mono.keys.values()] == [tpx and s <= 15 for s in ROWS]
+        mono = M.make_mono(vc, model, rows)
+    assert [k.tpx for k in mono.keys.values()] == [tpx and s <= 15 for s in rows]
     tpx_norm_scales = [mono.tpx_tensors[i]["enorm"] for i in M.MOE_LAYERS if tpx]
     tpx_saved = [t.clone() for t in tpx_norm_scales]
     assert all(model.layers[i].mono is mono for i in M.MOE_LAYERS)
@@ -110,7 +111,7 @@ def _step(tp: int, rank: int, device, tpx: bool) -> None:
         # all-gathered copy (`runtime._tpx_tensors`)
         for t, v in zip(tpx_norm_scales, tpx_saved):
             t.copy_(v if routed else torch.zeros_like(v))
-        for s in ROWS:
+        for s in rows:
             tag = f"rows {s}, routed {routed}"
             inp = M.step_inputs(s, tp, rank, device, seed=s)
             for i, name in names.items():
@@ -118,7 +119,7 @@ def _step(tp: int, rank: int, device, tpx: bool) -> None:
                 scales = [
                     torch.tensor([x], device=device) for x in (M.K_SCALE, M.V_SCALE)
                 ]
-                cache = M.kv_cache(tp, 16, fp8, device)
+                cache = M.kv_cache(tp, M.KV_BLOCKS, fp8, device)
                 caches[name] = (2 if fp8 else 1, cache, inp["slots"], *scales)
             with set_current_vllm_config(vc), set_forward_context(None, vc):
                 stock_kv.clear()
@@ -178,7 +179,7 @@ def _step(tp: int, rank: int, device, tpx: bool) -> None:
                     name,
                 )
                 k, v = mono_kv[name]
-                written = M.kv_cache(tp, 16, False, device)
+                written = M.kv_cache(tp, M.KV_BLOCKS, False, device)
                 one = torch.ones(1, device=device)
                 M.insert_kv(
                     written, torch.ones_like(k), torch.ones_like(v), slots, False, one,

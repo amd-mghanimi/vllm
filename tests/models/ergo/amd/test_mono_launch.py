@@ -180,10 +180,14 @@ def test_launch_widths_are_the_captured_decode_graphs(
         CUDAGraphMode.FULL_DECODE_ONLY,
         decode_query_lens=config.get_decode_cudagraph_query_lens(decode_query_len),
     )
+    row_cap = runtime.max_rows(
+        tp_size=config.parallel_config.tensor_parallel_size,
+        tpx=config.kernel_config.monokernel_tp_experts,
+    )
     captured = {
         d.num_tokens
         for d in manager._capture_descs[CUDAGraphMode.FULL]
-        if d.num_tokens <= runtime.MAX_ROWS
+        if d.num_tokens <= row_cap
     }
     widths = runtime.launch_widths(config, decode_query_len)
     assert widths == tuple(sorted(captured)) and widths
@@ -197,10 +201,17 @@ def test_launch_widths_are_the_captured_decode_graphs(
 # and the next layer's input alike.
 BOUNDS = {"res_out": (0.9999, 6e-3), "out": (0.999, 6e-3)}
 
-# (tp, TP-sharded experts, MXFP8 shared up / down, widths): 1, 2, 3 and the
-# edges of `runtime.MAX_ROWS` (16); TP-sharded experts up to their widest (15).
+# (tp, TP-sharded experts, MXFP8 shared up / down, widths): 1, 2, 3, 16,
+# high-batch DSpark c4/c8/c16/c24/c32 verify widths (28..224 on 128-CU
+# TP8 PCIe); TP-sharded experts up to their widest (15).
 CASES = {
     "tp8-ep": (8, False, (False, False), (1, 2, 3, 8, 15, 16)),
+    "tp8-ep-high-batch": (
+        8,
+        False,
+        (False, False),
+        (17, 24, 28, 32, 56, 112, 168, 224),
+    ),
     "tp8-tpx": (8, True, (False, False), (1, 7, 15)),
     "tp8-ep-mxfp8": (8, False, (True, True), (7,)),
     "tp8-ep-mxfp8-down": (8, False, (False, True), (15,)),
@@ -393,7 +404,9 @@ def _check_layer(
         _device_blocks,
         _tpx_tensors,
         _use_pcie_ar,
+        use_split_mono,
     )
+    from vllm.models.ergo.amd.mono.split import compile_split_layer
 
     blocks = _device_blocks()
     pcie_ar = _use_pcie_ar(tp, blocks) and not tpx
@@ -428,8 +441,16 @@ def _check_layer(
 
         tensors |= {n: pack_weight(ep[n]).contiguous() for n in ("w_o", "w_qkv")}
     failures = []
+    # Split-Mono's widths share this buffer, and no launch relies on what is in it
+    shared = torch.full(
+        (K.scratch_bytes(K.shared_layout(max(widths), tp)),),
+        255,
+        dtype=torch.uint8,
+        device=device,
+    )
     try:
         for s in widths:
+            split_mono = use_split_mono(s, blocks, pcie_ar, tp_size=tp, tpx=tpx)
             key = K.LayerBuild(
                 tokens=s,
                 tp=tp,
@@ -441,18 +462,27 @@ def _check_layer(
                 wo_packed=packed,
                 wqkv_packed=packed,
                 pcie_ar=pcie_ar,
+                split_mono=split_mono,
             )
             # every rank compiles before the first launch's waits start
-            compile_only(K.build_layer(key))
+            if split_mono:
+                compile_split_layer(key)
+            else:
+                compile_only(K.build_layer(key))
             scratch = torch.zeros(
-                K.scratch_bytes(K.scratch_layout(s, tp, blocks, pcie_ar=pcie_ar)),
+                K.scratch_bytes(
+                    K.scratch_layout(
+                        s, tp, blocks, pcie_ar=pcie_ar, split_mono=split_mono
+                    )
+                ),
                 dtype=torch.uint8,
                 device=device,
             )
-            K.arm_scratch(scratch, s, tp, blocks, pcie_ar=pcie_ar)
+            if not split_mono:
+                K.arm_scratch(scratch, s, tp, blocks, pcie_ar=pcie_ar)
             for step in range(STEPS):
                 failures += _check_step(
-                    me, key, tensors, scratch, peer, epoch, step, kv_past_4gib
+                    me, key, tensors, scratch, shared, peer, epoch, step, kv_past_4gib
                 )
     finally:
         peer.close()
@@ -460,7 +490,7 @@ def _check_layer(
 
 
 def _check_step(
-    me, key, tensors, scratch, peer, epoch, step, kv_past_4gib=False
+    me, key, tensors, scratch, shared, peer, epoch, step, kv_past_4gib=False
 ) -> list[str]:
     from vllm.distributed import get_tp_group
     from vllm.models.ergo.amd.mono import layer as K
@@ -506,7 +536,7 @@ def _check_step(
     torch.distributed.barrier(group=get_tp_group().cpu_group)
     K.run_layer(
         key, args, scratch=scratch, peers=peer.addresses, rank=rank,
-        epoch=epoch, layer=0, front=True, rope=True, kv=2,
+        epoch=epoch, layer=0, front=True, rope=True, kv=2, shared=shared,
     )  # fmt: skip
     torch.accelerator.synchronize()
     where = f"rank {rank} rows {s} step {step}"
@@ -570,8 +600,15 @@ def _remote(case: str):
 def test_layer_launch_matches_the_reference(
     monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    tp = CASES[case][0]
+    tp, tpx, _, widths = CASES[case]
     if torch.accelerator.device_count() < tp:
         pytest.skip(f"needs {tp} GPUs")
+    from vllm.models.ergo.amd.mono import layout as L
+    from vllm.models.ergo.amd.mono import runtime
+
+    if max(widths) > L.TILE_M:
+        blocks = runtime._device_blocks()
+        if not (blocks == 128 and runtime._use_pcie_ar(tp, blocks) and not tpx):
+            pytest.skip("high-batch S > 16 mono is enabled for 128-CU TP8 PCIe AR only")
     pytest.importorskip("flydsl")
     multi_process_parallel(monkeypatch, tp, 1, _remote(case))

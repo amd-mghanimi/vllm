@@ -42,29 +42,53 @@ from vllm.models.ergo.amd.mono.common.ops import (
 from vllm.models.ergo.amd.mono.common.sync import _spin
 from vllm.models.ergo.amd.mono.ops import (
     atomic_add,
+    bf16_round,
+    butterfly,
     drain_stores,
+    hw_rsq,
     ld_ptr64,
+    lds_barrier,
+    read_xcd_id,
     traced,
+    wave_sum,
 )
 
 H = L.HIDDEN
 WORLD_SIZE = 8
 NUM_SLOTS = 4
 MAX_AR_CTAS = 32
-XCDS = 4
+# Split-Mono's all-reduce workers run on the physical XCDs 0 and 2
+SPLIT_XCD_MASK = 0b0101
 HCA_MAX_ROWS = 2
 FLAG_STRIDE_I32 = 16  # 64 B cache line per CTA
 FLAGS_BASE = guard.FLAG_BYTES
 # Per-(slot, stage, xcd_slot) atomic arrival counters (64 B cache-line padded)
 XCD_CTR_WORDS = NUM_SLOTS * 3 * 8 * 16
+# Per-(claim_slot, xcd_slot) atomic worker claim counters for Split-Mono (64 B padded)
+CLAIM_SLOT_WORDS = 16
+CLAIM_WORDS = NUM_SLOTS * CLAIM_SLOT_WORDS
 
 
-def ar_ctas(rows: int) -> int:
-    """CTAs executing the PCIe collective of `rows` rows, the same number on
-    every XCD (an early AR2 off, AR2 + AR3 run as one of 2 S rows)."""
+def _active_xcds(xcd_mask: int) -> tuple[int, ...]:
+    mask = xcd_mask & 15
+    assert mask != 0, f"empty pcie_ar_xcd_mask: {xcd_mask}"
+    return tuple(x for x in range(4) if (mask >> x) & 1)
+
+
+def ar_ctas(rows: int, cap: int = MAX_AR_CTAS, xcd_mask: int = 15) -> int:
+    """CTAs executing the PCIe collective, rounded down to a multiple of active XCDs:
+    - rows < 16: up to 4
+    - rows == 16: up to 8
+    - rows > 16: up to min(MAX_AR_CTAS, cap) (AR2 passes cap=8)."""
+    n_xcds = len(_active_xcds(xcd_mask))
     if rows < 16:
-        return 4
-    return 8 if rows == 16 else MAX_AR_CTAS
+        raw = min(4, cap)
+    elif rows <= 16:
+        raw = min(8, cap)
+    else:
+        raw = min(MAX_AR_CTAS, cap)
+    n_per = max(1, min(16, raw // n_xcds))
+    return n_per * n_xcds
 
 
 def slot_bytes(max_ar_rows: int) -> int:
@@ -170,6 +194,40 @@ def read_seq(c):
 
 
 @traced
+def mark_seq(c, seq0):
+    """Mark that every wave of this CTA has read `seq0`. Without the barrier a late wave
+    could still read the counter after `bump_seq` moved it on."""
+    gpu.barrier()
+    if c["tid"] == 0:
+        bo.buffer_store(
+            seq0 + 1,
+            rsrc(c["epoch"]),
+            guard.GUARD_WORDS + c["bid"],
+            cache_modifier=CM_DEV,
+        )
+
+
+@traced
+def wait_seq_marks(c, seq0):
+    """CTA 0: wait until every CTA has read `seq0`; `bump_seq` may then advance it."""
+    if c["bid"] == 0:
+        if c["tid"] < c["blocks"]:
+            _spin(
+                lambda: fx.Int32(
+                    bo.buffer_load(
+                        rsrc(c["epoch"]),
+                        guard.GUARD_WORDS + c["tid"],
+                        vec_width=1,
+                        dtype=T.i32,
+                        cache_modifier=CM_DEV,
+                    )
+                ),
+                lambda v: v != seq0 + 1,
+            )
+        gpu.barrier()
+
+
+@traced
 def bump_seq(c, seq0, delta):
     """Advance the monotonic PCIe AR sequence counter by `delta` on CTA 0 tid 0."""
     if (c["bid"] == 0) & (c["tid"] == 0):
@@ -193,7 +251,7 @@ def ag_addr(c, seq, rows):
 @traced
 def wait_done(c, done_name, rows):
     """Boundary CTAs wait for all `ar_ctas(rows)` AR workers to finish."""
-    n_ar = ar_ctas(rows)
+    n_ar = ar_ctas(rows, xcd_mask=c.get("pcie_ar_xcd_mask", 15))
     if c["tid"] < n_ar:
         c["poll"]([(c[done_name], c["tid"], 1)])
     gpu.barrier()
@@ -274,11 +332,25 @@ def _stage_sync(
 
 
 @traced
-def _run_hca2(c, x_in, out, rows, seq, wbid, xcd_slot, n_per_xcd):
+def zero_claim_slot(c, slot_idx: int):
+    """Zero one per-XCD atomic worker-claim slot (`0..NUM_SLOTS-1`) on CTA 0.
+    Called from a subsequent kernel after the kernel that used `slot_idx` exited."""
+    if (c["bid"] == 0) & (c["tid"] < 4):
+        bo.buffer_store(
+            fx.Int32(0),
+            rsrc(c["ar_claim"]),
+            slot_idx * CLAIM_SLOT_WORDS + c["tid"],
+            cache_modifier=CM_DEV,
+        )
+
+
+@traced
+def _run_hca2(c, x_in, out, rows, seq, wbid, xcd_slot, n_per_xcd, cap=None):
     """2-lap HCA on worker CTAs `wbid in 0 .. ar_ctas(rows) - 1` (`rows <= 2`)."""
     tid, bid = c["tid"], wbid
     thr = c.get("threads", THREADS)
-    n_ar = ar_ctas(rows)
+    xcd_mask = c.get("pcie_ar_xcd_mask", 15)
+    n_ar = ar_ctas(rows, MAX_AR_CTAS if cap is None else cap, xcd_mask)
     tp = c["tp"]
     peers = c["peers_tab"]
     slot_stride = c["pcie_slot_bytes"]
@@ -480,13 +552,21 @@ def _run_3stage(
     wbid,
     xcd_slot,
     n_per_xcd,
+    cap=None,
+    rs_only_ssq=False,
+    fuse_shared=False,
 ):
     """RS4 -> AR2 (r ^ 4, fp32) -> AG4 on worker CTAs `0 .. ar_ctas(rows) - 1`.
     The result stays in the payload slot: boundary CTAs read `my_pay[ag_off]`
-    (`ag_addr`, `CM_SYS`)."""
+    (`ag_addr`, `CM_SYS`).
+    When `rs_only_ssq=True`, stores the reduced owned quarter into `out` (`CM_DEV`),
+    writes per-wave squared sums into `c['ar2_ssq_w']`, and skips AG4 completely.
+    When `fuse_shared=True`, computes `r3` in LDS from `c['ar2_ssq_w']` and folds
+    `bf16(shared * r3 * shared_scale)` into `routed` in-register right before AG4."""
     tid, bid = c["tid"], wbid
     thr = c.get("threads", THREADS)
-    n_ar = ar_ctas(rows)
+    xcd_mask = c.get("pcie_ar_xcd_mask", 15)
+    n_ar = ar_ctas(rows, MAX_AR_CTAS if cap is None else cap, xcd_mask)
     tp = c["tp"]
     peers = c["peers_tab"]
     slot_stride = c["pcie_slot_bytes"]
@@ -522,9 +602,11 @@ def _run_3stage(
     ar2_self_off = 6 * q_bytes
     ag_off = 8 * q_bytes
 
-    cta_vecs = -(-((q_vecs + n_ar - 1) // n_ar) // 8) * 8
+    cta_align = 64 if rs_only_ssq else 8
+    cta_vecs = -(-((q_vecs + n_ar - 1) // n_ar) // cta_align) * cta_align
     iters = max(1, (cta_vecs + thr - 1) // thr)
     keep_regs = iters <= 2
+    use_ar_lds = (not keep_regs) and (c.get("ar_lds_words", 0) >= iters * thr * 8)
 
     base_idx = bid * cta_vecs
     end_idx = fx.min(base_idx + cta_vecs, q_vecs)
@@ -633,9 +715,14 @@ def _run_3stage(
             v_bf = _pack_bf16x8(acc)
             if const_expr(keep_regs):
                 saved_bf.append(v_bf)
+            elif const_expr(use_ar_lds):
+                fx.ptr_store(
+                    v_bf.bitcast(fx.Float32),
+                    c["ar_lds"] + (i * thr + tid) * 8,
+                )
             if in_b:
                 bo.buffer_store(v_bf, partner_ar2_rsrc, idx * 4, cache_modifier=0)
-                if const_expr(not keep_regs):
+                if const_expr((not keep_regs) and (not use_ar_lds)):
                     bo.buffer_store(v_bf, my_self_ar2_rsrc, idx * 4, cache_modifier=0)
         else:
             v_lo = fx.Vector.from_elements([acc[0], acc[1], acc[2], acc[3]], fx.Float32)
@@ -643,12 +730,15 @@ def _run_3stage(
             if const_expr(keep_regs):
                 saved_lo.append(v_lo)
                 saved_hi.append(v_hi)
+            elif const_expr(use_ar_lds):
+                fx.ptr_store(v_lo, c["ar_lds"] + (i * thr + tid) * 8)
+                fx.ptr_store(v_hi, c["ar_lds"] + ((i * thr + tid) * 8 + 4))
             if in_b:
                 bo.buffer_store(v_lo, partner_ar2_rsrc, (idx * 2) * 4, cache_modifier=0)
                 bo.buffer_store(
                     v_hi, partner_ar2_rsrc, (idx * 2 + 1) * 4, cache_modifier=0
                 )
-                if const_expr(not keep_regs):
+                if const_expr((not keep_regs) and (not use_ar_lds)):
                     bo.buffer_store(
                         v_lo, my_self_ar2_rsrc, (idx * 2) * 4, cache_modifier=0
                     )
@@ -669,12 +759,42 @@ def _run_3stage(
         partner_flg=partner_flg,
     )
 
-    # --- Stage 2 Reduce (sock0 + sock1) -> own shard ---
+    # --- Stage 2 Reduce (sock0 + sock1) -> own shard (+ keep_out in regs or ar_lds) ---
     my_ar2_rsrc = rsrc(uniform64(my_pay + fx.Int64(ar2_off)))
     my_ag_slot_off = fx.Int64(ag_off) + fx.Int64(local) * fx.Int64(q_bytes)
-    own_out_rsrc = rsrc(uniform64(my_pay + my_ag_slot_off))
+    if const_expr(rs_only_ssq):
+        own_out_rsrc = rsrc(uniform64(out))
+        own_out_cm = CM_DEV
+        ssq_w_rsrc = rsrc(c["ar2_ssq_w"])
+    else:
+        own_out_rsrc = rsrc(uniform64(my_pay + my_ag_slot_off))
+        own_out_cm = 0
+    if const_expr(fuse_shared):
+        # r3[t_local] of this rank's rows // 4 tokens from AR2's 16 wave ssq partials
+        n_tok_q = rows // 4
+        n_sq = n_tok_q * 16
+        ssq_rsrc = rsrc(c["ar2_ssq_w"])
+        for sq_i in range_constexpr((n_sq + thr - 1) // thr):
+            sq_idx = sq_i * thr + tid
+            ti_c = fx.min(sq_idx, fx.Int32(n_sq - 1))
+            w_sq = fx.Float32(
+                bo.buffer_load(
+                    ssq_rsrc,
+                    ti_c,
+                    vec_width=1,
+                    dtype=T.f32,
+                    cache_modifier=CM_DEV,
+                )
+            )
+            tot_sq = butterfly(w_sq, (8, 4, 2, 1))
+            r3_v = hw_rsq(tot_sq * fx.Float32(1.0 / H) + fx.Float32(c["eps"]))
+            if (sq_idx < n_sq) & ((sq_idx & 15) == 0):
+                fx.ptr_store(r3_v, c["red"] + (sq_idx >> 4))
+        lds_barrier()
+        sh_slice_rsrc = rsrc(c["ar23_out"])
+        ss_rsrc = rsrc(c["args"]["shared_scale"])
     is_sock0 = sock == 0
-    keep_out = iters <= 4
+    keep_out = (not rs_only_ssq) and (iters <= 4)
     saved_out = []
 
     # remote AR2 CM_SYS loads in batches of 2 iterations (<= 16 VGPRs)
@@ -728,6 +848,13 @@ def _run_3stage(
                 r_bf = pre_r_bf[bi]
                 if const_expr(keep_regs):
                     s_bf = saved_bf[i]
+                elif const_expr(use_ar_lds):
+                    s_bf = fx.Vector(
+                        fx.ptr_load(
+                            c["ar_lds"] + (i * thr + tid) * 8,
+                            result_type=fx.Vector.make_type(4, fx.Float32),
+                        )
+                    ).bitcast(fx.Int32)
                 else:
                     s_bf = fx.Vector(
                         bo.buffer_load(
@@ -750,6 +877,19 @@ def _run_3stage(
                 if const_expr(keep_regs):
                     s_lo = saved_lo[i]
                     s_hi = saved_hi[i]
+                elif const_expr(use_ar_lds):
+                    s_lo = fx.Vector(
+                        fx.ptr_load(
+                            c["ar_lds"] + (i * thr + tid) * 8,
+                            result_type=fx.Vector.make_type(4, fx.Float32),
+                        )
+                    )
+                    s_hi = fx.Vector(
+                        fx.ptr_load(
+                            c["ar_lds"] + ((i * thr + tid) * 8 + 4),
+                            result_type=fx.Vector.make_type(4, fx.Float32),
+                        )
+                    )
                 else:
                     s_lo = fx.Vector(
                         bo.buffer_load(
@@ -779,12 +919,64 @@ def _run_3stage(
                     for j in range(4)
                 ]
             out_vec = _pack_bf16x8(tot)
-            if const_expr(keep_out):
-                saved_out.append(out_vec)
-            if in_b:
-                bo.buffer_store(out_vec, own_out_rsrc, idx * 4, cache_modifier=0)
+            if const_expr(fuse_shared):
+                g_bf = _unpack_bf16x8(out_vec)
+                sv_vec = fx.Vector(
+                    bo.buffer_load(
+                        sh_slice_rsrc,
+                        idx_c * 4,
+                        vec_width=4,
+                        dtype=T.i32,
+                        cache_modifier=CM_DEV,
+                    )
+                )
+                sv = _unpack_bf16x8(sv_vec)
+                r3 = fx.ptr_load(c["red"] + (idx_c >> 10))
+                col8 = (idx_c & 1023) * 8
+                ss_lo = fx.Vector(
+                    bo.buffer_load(
+                        ss_rsrc, col8, vec_width=4, dtype=T.f32, cache_modifier=0
+                    )
+                )
+                ss_hi = fx.Vector(
+                    bo.buffer_load(
+                        ss_rsrc, col8 + 4, vec_width=4, dtype=T.f32, cache_modifier=0
+                    )
+                )
+                sh_f = [bf16_round(sv[j] * r3 * ss_lo[j]) for j in range(4)] + [
+                    bf16_round(sv[4 + j] * r3 * ss_hi[j]) for j in range(4)
+                ]
+                out_vec = _pack_bf16x8([g_bf[j] + sh_f[j] for j in range(8)])
+            if const_expr(rs_only_ssq):
+                if in_b:
+                    bo.buffer_store(
+                        out_vec, own_out_rsrc, idx * 4, cache_modifier=own_out_cm
+                    )
+                bf_s = _unpack_bf16x8(out_vec)
+                sq = bf_s[0] * bf_s[0]
+                for j in range_constexpr(1, 8):
+                    sq = sq + bf_s[j] * bf_s[j]
+                w_sq = wave_sum(sq)
+                if in_b & (c["lane"] == 0):
+                    bo.buffer_store(w_sq, ssq_w_rsrc, idx >> 6, cache_modifier=CM_DEV)
+            else:
+                if const_expr(keep_out):
+                    saved_out.append(out_vec)
+                elif const_expr(use_ar_lds):
+                    fx.ptr_store(
+                        out_vec.bitcast(fx.Float32),
+                        c["ar_lds"] + (i * thr + tid) * 8,
+                    )
+                if in_b:
+                    bo.buffer_store(
+                        out_vec, own_out_rsrc, idx * 4, cache_modifier=own_out_cm
+                    )
 
-    # --- Stage 3 (AG4) Push: one peer at a time, in contiguous bursts ---
+    if const_expr(rs_only_ssq):
+        return
+
+    # --- Stage 3 (AG4) Push: 1-peer-at-a-time contiguous bursts (zero BAR thrash,
+    # zero `own_out_rsrc` reloads via `saved_out` or `ar_lds`!) ---
     for s_idx in range_constexpr(3):
         peer_ag_rsrc = rsrc(uniform64(rot_pay[s_idx] + my_ag_slot_off))
         for i in range_constexpr(iters):
@@ -792,6 +984,13 @@ def _run_3stage(
             if idx < end_idx:
                 if const_expr(keep_out):
                     ov = saved_out[i]
+                elif const_expr(use_ar_lds):
+                    ov = fx.Vector(
+                        fx.ptr_load(
+                            c["ar_lds"] + (i * thr + tid) * 8,
+                            result_type=fx.Vector.make_type(4, fx.Float32),
+                        )
+                    ).bitcast(fx.Int32)
                 else:
                     ov = fx.Vector(
                         bo.buffer_load(
@@ -799,7 +998,7 @@ def _run_3stage(
                             idx * 4,
                             vec_width=4,
                             dtype=T.i32,
-                            cache_modifier=0,
+                            cache_modifier=own_out_cm,
                         )
                     )
                 bo.buffer_store(ov, peer_ag_rsrc, idx * 4, cache_modifier=0)
@@ -831,19 +1030,51 @@ def run_addr(
     seq,
     wbid=None,
     n_producers=None,
+    ar_cap=None,
+    rs_only_ssq=False,
+    fuse_shared=False,
+    skip_rdy_wait=False,
+    atomic_claim_slot=None,
 ):
-    """The 2-socket PCIe collective on worker CTAs `wb in 0 .. ar_ctas(rows) - 1`."""
-    n_ar = ar_ctas(rows)
-    n_per_xcd = n_ar // XCDS
+    """The 2-socket PCIe collective on worker CTAs `wb in 0 .. ar_ctas(rows) - 1`.
+    When `atomic_claim_slot` is set (Split-Mono `HA`/`HM`/`HB`), selects workers on
+    active physical XCDs via per-XCD atomic claim on `c["ar_claim"]` so back-to-back
+    CUDA-graphed kernel launches remain 100% immune to SPI block-to-XCD skew."""
+    cap = MAX_AR_CTAS if ar_cap is None else ar_cap
+    xcd_mask = c.get("pcie_ar_xcd_mask", 15)
+    active_xcds = _active_xcds(xcd_mask)
+    n_xcds = len(active_xcds)
+    n_ar = ar_ctas(rows, cap, xcd_mask)
+    n_per_xcd = n_ar // n_xcds
     raw_b = uniform(c["bid"] if wbid is None else wbid)
     n_prod = c["blocks"] if n_producers is None else n_producers
-    # All 4 XCDs active: round-robin CTAs `0 .. n_ar-1` have `raw_b % 4` on the
-    # same physical XCD (1 `buffer_wbl2` per XCD, no cross-rank XCC_ID).
-    active = raw_b < n_ar
-    wb = raw_b
-    xcd_slot = raw_b % XCDS
+    if const_expr(atomic_claim_slot is not None):
+        xcd = uniform(read_xcd_id() & 3)
+        xcd_slot = fx.Int32(-1)
+        for si, ax in enumerate(active_xcds):
+            xcd_slot = (xcd == ax).select(fx.Int32(si), xcd_slot)
+        xcd_slot = uniform(xcd_slot)
+        k = fx.Int32(n_per_xcd)
+        if xcd_slot >= 0:
+            claim_addr = (
+                c["ar_claim"]
+                + fx.Int64(atomic_claim_slot * CLAIM_SLOT_WORDS + xcd_slot) * 4
+            )
+            if c["tid"] == 0:
+                fx.ptr_store(atomic_add(claim_addr, 1), c["rs"] + 15)
+            gpu.barrier()
+            k = uniform(fx.ptr_load(c["rs"] + 15))
+        active = (xcd_slot >= 0) & (k < n_per_xcd)
+        wb = uniform(xcd_slot * n_per_xcd + k)
+    else:
+        assert xcd_mask == 15
+        # All 4 XCDs active: round-robin CTAs `0 .. n_ar-1` have `raw_b % 4` on the
+        # same physical XCD (1 `buffer_wbl2` per XCD, no cross-rank XCC_ID).
+        active = raw_b < n_ar
+        wb = raw_b
+        xcd_slot = raw_b % 4
     if active:
-        if const_expr(rdy_name is not None):
+        if const_expr(not skip_rdy_wait and rdy_name is not None):
             if c["tid"] < n_prod:
                 c["poll"]([(c[rdy_name], c["tid"], 1)])
             gpu.barrier()
@@ -857,6 +1088,7 @@ def run_addr(
                 wb,
                 xcd_slot,
                 n_per_xcd,
+                cap=cap,
             )
         else:
             _run_3stage(
@@ -868,6 +1100,9 @@ def run_addr(
                 wb,
                 xcd_slot,
                 n_per_xcd,
+                cap=cap,
+                rs_only_ssq=rs_only_ssq,
+                fuse_shared=fuse_shared,
             )
         wait_vmem()
         gpu.barrier()
@@ -885,6 +1120,7 @@ def run(
     done_name,
     rows,
     seq,
+    atomic_claim_slot=None,
 ):
     """Execute the 2-socket PCIe collective on CTAs `0 .. ar_ctas(rows) - 1`."""
     run_addr(
@@ -895,4 +1131,5 @@ def run(
         done_name,
         rows,
         seq,
+        atomic_claim_slot=atomic_claim_slot,
     )

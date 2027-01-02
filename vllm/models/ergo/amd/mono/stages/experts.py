@@ -438,7 +438,7 @@ def down_loads(c, u, live=None):
     in this wave's K eighth: w2 tiles + scale words, and for s <= 16 its picks'
     INTER loaded once and shared across both row groups (none read unless
     `live`)."""
-    xs0 = _load_inter_tile(c, u, 0, live)
+    xs0 = _load_inter_tile(c, u, 0, live) if c["S"] <= TILE_M else ()
     return (*down_wloads(c, u, live), xs0)
 
 
